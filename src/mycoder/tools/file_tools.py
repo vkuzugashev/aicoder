@@ -25,6 +25,26 @@ def read_text_auto(path) -> Tuple[str, str]:
     return data.decode("utf-8", errors="replace"), "utf-8 (replace)"
 
 
+def _dominant_eol(path) -> str:
+    """Return the prevailing line ending of a file (CRLF or LF), empty if unknown."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return ""
+    crlf = raw.count(b"\r\n")
+    lf = raw.count(b"\n") - crlf
+    if crlf == 0 and lf == 0:
+        return ""
+    return "\r\n" if crlf >= lf else "\n"
+
+
+
+def _match_eol(content: str, eol: str) -> str:
+    """Normalize content line endings to eol (LF when eol is empty)."""
+    lf = content.replace("\r\n", "\n")
+    return lf.replace("\n", "\r\n") if eol == "\r\n" else lf
+
+
 def _is_read_only(path: Path) -> bool:
     """Read-only отключён: агент читает и пишет прямо в рабочей папке (CWD)."""
     return False
@@ -208,9 +228,10 @@ def write_file(path: str, content: str, overwrite: bool = False):
         return f"❌ Файл уже существует: '{path}'. Используй overwrite=True для перезаписи"
     
     print(f"📄 Запись файла: {path}")
+    eol = _dominant_eol(file_path)
     try:
         with open(file_path, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
+            f.write(_match_eol(content, eol))
             print(f"📄 Файл записан: {path}")
         return f'✅ Файл успешно записан'
     except Exception as e:
@@ -282,8 +303,9 @@ def append_file(path: str, content: str) -> str:
     file_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         existed = file_path.exists()
+        eol = _dominant_eol(file_path)
         with open(file_path, "a", encoding="utf-8", newline="") as f:
-            f.write(content)
+            f.write(_match_eol(content, eol))
         total = sum(1 for _ in open(file_path, "r", encoding="utf-8", errors="replace"))
         print(f"📄 Append в файл: {path}")
         action = "дописано в" if existed else "создан и записан"

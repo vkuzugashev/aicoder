@@ -5,6 +5,9 @@ from typing import Tuple
 from langchain_core.tools import tool
 
 from ..config import config
+from ..utils import context as ctx
+from ..utils import sandbox
+from ..utils.sandbox import SandboxError
 
 # Единая рабочая директория (из config) = папка, откуда запущен агент
 WORK_DIR = config.WORK_DIR
@@ -54,65 +57,28 @@ def _chunk_note(content: str) -> str:
             f"Этот объём занимает контекст — большие файлы пиши частями через append_file.")
 
 
-def _is_read_only(path: Path) -> bool:
-    """Read-only отключён: агент читает и пишет прямо в рабочей папке (CWD)."""
-    return False
+# Служебные пометки окна контекста (utils/context.py). Модель видит их в собственной
+# истории: аргумент большой записи сворачивается в строку вида "[CONTEXT-TRIM] …".
+# Если она вернёт этот вызов с тем же аргументом, пометка физически станет содержимым
+# файла (реальный инцидент), поэтому запись такого payload отклоняется.
+# Сравнение по ПРЕФИКСУ, а не по вхождению: литерал тега в середине файла (правка
+# самого context.py, тесты, README) записывать не мешает.
+_CTX_MARKERS = (ctx.TRIM_TAG, ctx.COMPACT_TAG, ctx.COMPRESS_TAG, *ctx.LEGACY_TRIM_TAGS)
 
 
-def _read_only_error(path: str) -> str:
-    return (f"❌ Папка с исходниками '{config.SOURCE_DIR_NAME}' доступна только для чтения. "
-            f"Запись запрещена: '{path}'. Результат пиши в '{config.TARGET_DIR_NAME}'.")
+def _looks_like_context_marker(text) -> bool:
+    """True, если payload начинается со служебной пометки окна контекста."""
+    s = str(text or "").lstrip()
+    return any(s.startswith(m) for m in _CTX_MARKERS)
 
 
-def _canonical(p: Path) -> Path:
-    """Снимает расширенный префикс Windows (extended-length path вида backslash-backslash-?-backslash),
-    чтобы пути корректно сравнивались и открывались. На других ОС возвращает путь как есть."""
-    s = str(p)
-    if s.startswith("\\\\?\\UNC\\"):
-        return Path("\\\\" + s[8:])
-    if s.startswith("\\\\?\\"):
-        return Path(s[4:])
-    return p
+def _context_marker_error(key: str, path: str) -> str:
+    return (f'❌ Файл не изменён: аргумент «{key}» начинается со служебной пометки окна '
+            f'контекста ({_CTX_MARKERS[0]}…), а не с содержимого. Такое значение пришло из '
+            f'свёрнутой истории вызовов и не является текстом файла. Перечитай файл через '
+            f'read_file("{path}") и работай с реальным содержимым; большой объём пиши '
+            f'частями через append_file.')
 
-
-def _safe_path(path: str, base_dir: Path) -> Path:
-    """
-    Проверяет, что путь находится внутри разрешенной директории.
-
-    Args:
-        path: Путь к файлу/папке (относительный или абсолютный)
-        base_dir: Базовая разрешенная директория
-
-    Returns:
-        Абсолютный нормализованный путь (без расширенного префикса Windows)
-
-    Raises:
-        PermissionError: Если путь выходит за пределы base_dir
-    """
-    base_resolved = _canonical(base_dir.resolve())
-
-    # Обработка пустого пути
-    if not path or path == "":
-        return base_resolved
-
-    # Объединяем с base_dir только если путь не абсолютный
-    if os.path.isabs(path):
-        full_path = _canonical(Path(path).resolve())
-    else:
-        full_path = _canonical((base_dir / path).resolve())
-
-    # Сравниваем нормализованные представления (регистр/разделители),
-    # снимая расхождения расширенного префикса — иначе relative_to ложно отказывает.
-    b = os.path.normcase(str(base_resolved)).rstrip("\\/")
-    f = os.path.normcase(str(full_path))
-    if f == b or f.startswith(b + os.sep):
-        return full_path
-
-    raise PermissionError(
-        f"Доступ запрещен!\n"
-        f"  Разрешенная директория: {base_resolved}\n"
-        f"  Запрошенный путь: {full_path}"
-    )
 
 # --- Функции для работы с каталогами ---
 @tool
@@ -121,7 +87,10 @@ def list_dir(path: str = "") -> str:
     Возвращает список элементов директории с указанием типа: файл или папка.
     Возвращает строку с результатом или сообщение об ошибке.
     """
-    dir_path = _safe_path(path, WORK_DIR)
+    try:
+        dir_path = sandbox.resolve_read(path, tool="list_dir")
+    except SandboxError as e:
+        return f"❌ {e}"
     
     # Проверяем существование директории
     if not os.path.exists(dir_path):
@@ -148,17 +117,19 @@ def list_dir(path: str = "") -> str:
             result += f"\n…и ещё {len(items) - limit} позиций (всего {len(items)}). Уточни путь."
         return result
         
-    except PermissionError:
-        return f"❌ Нет прав на чтение директории: '{path}'"
+    except PermissionError as e:
+        # Отказ песочницы обработан выше; сюда приходят только права ОС на папку
+        return f"❌ Нет прав на чтение директории: '{path}' ({e})"
     except Exception as e:
         return f"❌ Ошибка при чтении директории: {str(e)}"
 
 @tool
 def create_dir(path: str):
     """Создает директорию."""
-    dir_path = _safe_path(path, WORK_DIR)
-    if _is_read_only(dir_path):
-        return _read_only_error(path)
+    try:
+        dir_path = sandbox.resolve_write(path, tool="create_dir")
+    except SandboxError as e:
+        return f"❌ {e}"
     if dir_path.exists():
         if dir_path.is_dir():
             return f"❌ Директория уже существует: '{path}'"
@@ -168,13 +139,14 @@ def create_dir(path: str):
 @tool
 def delete_dir(path: str):
     """Удаляет директорию."""
-    dir_path = _safe_path(path, WORK_DIR)
-    if _is_read_only(dir_path):
-        return _read_only_error(path)
+    try:
+        dir_path = sandbox.resolve_write(path, tool="delete_dir")
+    except SandboxError as e:
+        return f"❌ {e}"
     if not dir_path.exists():
         return f"❌ Директория не найдена: '{path}'"
-    if dir_path == WORK_DIR.resolve():
-        return "❌ Нельзя удалить рабочую директорию"
+    if sandbox.is_root(dir_path):
+        return "❌ Нельзя удалить рабочую директорию (корень доступа)"
     shutil.rmtree(dir_path)
     return f'✅ Директория успешно удалена {dir_path}'
 
@@ -188,7 +160,10 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
     Возвращает строки с номерами и подсказку, как читать дальше.
     Кодировка определяется автоматически (utf-8, затем запасные).
     """
-    file_path = _safe_path(path, WORK_DIR)
+    try:
+        file_path = sandbox.resolve_read(path, tool="read_file")
+    except SandboxError as e:
+        return f"❌ {e}"
 
     if not os.path.exists(file_path):
         return f"❌ Файл не найден: '{path}'"
@@ -246,9 +221,13 @@ def write_file(path: str, content: str, overwrite: bool = False):
     Записывает файл в рабочую директорию.
     Если файл существует и overwrite=False — выбрасывает ошибку.
     """
-    file_path = _safe_path(path, WORK_DIR)
-    if _is_read_only(file_path):
-        return _read_only_error(path)
+    try:
+        file_path = sandbox.resolve_write(path, tool="write_file")
+    except SandboxError as e:
+        return f"❌ {e}"
+    if _looks_like_context_marker(content):
+        print(f"⛔ write_file: content — пометка окна контекста, запись отклонена: {path}")
+        return _context_marker_error("content", path)
     file_path.parent.mkdir(parents=True, exist_ok=True)
 
     if file_path.exists() and not overwrite:
@@ -271,13 +250,20 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
     Безопаснее полной перезаписи при малом лимите ответа модели.
     replace_all=False требует, чтобы old_text встречался ровно один раз.
     """
-    file_path = _safe_path(path, WORK_DIR)
+    try:
+        file_path = sandbox.resolve_write(path, tool="edit_file")
+    except SandboxError as e:
+        return f"❌ {e}"
     if not file_path.exists():
         return f"❌ Файл не найден: '{path}'"
     if file_path.is_dir():
         return f"❌ Это директория, а не файл: '{path}'"
     if not old_text:
         return "❌ old_text пуст — для создания файла используй write_file/append_file"
+    for key, value in (("new_text", new_text), ("old_text", old_text)):
+        if _looks_like_context_marker(value):
+            print(f"⛔ edit_file: {key} — пометка окна контекста, правка отклонена: {path}")
+            return _context_marker_error(key, path)
 
     text, enc = read_text_auto(file_path)
     count = text.count(old_text)
@@ -326,7 +312,13 @@ def append_file(path: str, content: str) -> str:
     Используется для построения больших файлов по частям, когда весь файл
     не помещается в один ответ модели.
     """
-    file_path = _safe_path(path, WORK_DIR)
+    try:
+        file_path = sandbox.resolve_write(path, tool="append_file")
+    except SandboxError as e:
+        return f"❌ {e}"
+    if _looks_like_context_marker(content):
+        print(f"⛔ append_file: content — пометка окна контекста, запись отклонена: {path}")
+        return _context_marker_error("content", path)
     file_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         existed = file_path.exists()
@@ -341,25 +333,12 @@ def append_file(path: str, content: str) -> str:
         return f"❌ Ошибка дописи '{path}': {e}"
 
 @tool
-def create_file(path: str):
-    """Создает файл. Ошибается, если файл уже есть."""
-    file_path = _safe_path(path, WORK_DIR)
-    if file_path.exists():
-        return f"❌ Файл уже существует: '{path}'."
-    try:
-        with os.open(file_path, os.O_CREAT) as f:
-            pass
-        print(f"📄 Файл создан: {path}")
-        return f'✅ Файл успешно создан'
-    except Exception as e:
-        return f"❌ Ошибка при создании файла: {str(e)}"
-
-@tool
 def delete_file(path: str):
     """Удаляет файл."""
-    file_path = _safe_path(path, WORK_DIR)
-    if _is_read_only(file_path):
-        return _read_only_error(path)
+    try:
+        file_path = sandbox.resolve_write(path, tool="delete_file")
+    except SandboxError as e:
+        return f"❌ {e}"
     if file_path.exists():
         try:
             file_path.unlink()
@@ -373,8 +352,11 @@ def delete_file(path: str):
 @tool
 def copy_file(path: str, pathto: str):
     """Копирует файл из path в pathto (источник остаётся на месте)."""
-    src = _safe_path(path, WORK_DIR)
-    dst = _safe_path(pathto, WORK_DIR)
+    try:
+        src = sandbox.resolve_read(path, tool="copy_file")
+        dst = sandbox.resolve_write(pathto, tool="copy_file")
+    except SandboxError as e:
+        return f"❌ {e}"
     if not src.exists():
         return f"❌ Файл не найден: '{path}'"
     if src.is_dir():
@@ -393,7 +375,10 @@ def file_exists(path: str):
     Проверяет, существует ли файл.
     Возвращает True, если файл существует и это именно файл (не папка).
     """
-    file_path = _safe_path(path, WORK_DIR)
+    try:
+        file_path = sandbox.resolve_read(path, tool="file_exists")
+    except SandboxError as e:
+        return f"❌ {e}"
     if file_path.exists():
         if file_path.is_file():
             print(f"📄 Файл найден: {path}")
@@ -407,7 +392,10 @@ def dir_exists(path: str):
     Проверяет, существует ли директория.
     Возвращает True, если путь указывает на существующую папку.
     """
-    dir_path = _safe_path(path, WORK_DIR)
+    try:
+        dir_path = sandbox.resolve_read(path, tool="dir_exists")
+    except SandboxError as e:
+        return f"❌ {e}"
     if dir_path.exists():
         if dir_path.is_dir():
             print(f"📁 Директория найдена: {path}")
@@ -418,7 +406,15 @@ def dir_exists(path: str):
 @tool
 def pwd():
     """
-    Получить путь к текущей рабочей директории
+    Получить путь к текущей рабочей директории и границы доступа к файлам.
     """
-    return WORK_DIR
+    if not sandbox.enabled():
+        return f"{WORK_DIR}\nПесочница выключена (SANDBOX_MODE=off): доступ без ограничений."
+    rw, ro = sandbox.roots()
+    lines = [f"Рабочая папка: {rw[0]}"]
+    extra = [f"{p} (чтение+запись)" for p in rw[1:]] + [f"{p} (только чтение)" for p in ro]
+    if extra:
+        lines.append("Дополнительно открыто: " + "; ".join(extra))
+    lines.append("Вне этих корней чтение и запись запрещены (и через run_command тоже).")
+    return "\n".join(lines)
 

@@ -17,7 +17,9 @@ from langchain_core.documents import Document
 
 class RAGStore:
     """Единое хранилище: код проекта + история диалога + решения"""
-    
+
+    enabled = True  # у заглушки _NoRAG стоит False
+
     def __init__(self):
         self.embeddings = None
         self.code_store = None
@@ -438,11 +440,49 @@ class RAGStore:
 
 # Глобальное хранилище - ленивая инициализация через функцию
 
+class _NoRAG:
+    """
+    Заглушка для RAG_ENABLED=false.
+
+    Нужна, чтобы ни одна точка вызова (баннер, индексация, память, инструменты)
+    не притащила Chroma и sentence-transformers: тяжёлые модули импортируются
+    только внутри _init_stores(), а до неё с заглушкой дело не доходит.
+    """
+
+    enabled = False
+
+    _OFF = "RAG отключён (RAG_ENABLED=false): поиск по коду и истории недоступен."
+
+    def search_code(self, query: str, k: int = 5) -> str:
+        return self._OFF
+
+    def search_memory(self, query: str, k: int = 10) -> str:
+        return self._OFF
+
+    def get_decisions(self, limit: int = 15) -> str:
+        return self._OFF
+
+    def get_recent_context(self, query: str, limit: int = 10) -> str:
+        return ""
+
+    def add_message(self, msg, importance: float = 0.5) -> None:
+        return None
+
+    def add_decision(self, text: str) -> None:
+        return None
+
+    def index_directory(self, directory, files_extensions=None, force: bool = False) -> None:
+        print("[RAG] Отключён (RAG_ENABLED=false), индексация пропущена")
+
+    def get_stats(self) -> dict:
+        return {"code_docs": 0, "memory_docs": 0}
+
+
 def get_rag_store():
-    """Получить экземпляр RAGStore с ленивой инициализацией"""
+    """RAGStore с ленивой инициализацией либо заглушка, если RAG_ENABLED=false"""
     global rag
     if rag is None:
-        rag = RAGStore()
+        rag = RAGStore() if config.RAG_ENABLED else _NoRAG()
     return rag
 
 # Сохраняем старую переменную rag для совместимости

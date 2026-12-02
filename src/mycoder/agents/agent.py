@@ -7,6 +7,8 @@ import sys
 import asyncio
 import time
 import signal
+import threading
+from collections import deque
 from typing import Annotated, List, TypedDict, Optional
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +34,13 @@ rag = get_rag_store()
 
 from ..utils.metrics import metrics
 from ..utils import context as ctx
+from ..utils import sandbox
+from ..utils.streams import ensure_utf8_streams, say
+
+# Вывод содержит псевдографику и эмодзи: без UTF-8 print() бросает UnicodeEncodeError,
+# а ход ради служебной строки прерывать нельзя. cli.py делает то же самое, но агент
+# импортируется и напрямую (`python -m mycoder.agents.agent`), и в тестах.
+ensure_utf8_streams()
 
 from ..tools.file_tools import (
     list_dir, read_file, write_file, create_dir,
@@ -39,6 +48,7 @@ from ..tools.file_tools import (
     edit_file, append_file
 )
 from ..tools.build_tools import npm_install, npm_build, run_command
+from ..tools import processes
 from ..tools.state_tools import (
     init_project_state, read_project_state, get_roadmap_item,
     update_state_section, set_item_status, start_item, complete_plan_step, close_item,
@@ -82,15 +92,16 @@ tools = [
     npm_install, npm_build, run_command,
     # Навигация
     pwd,
-    # RAG-память
-    search_memory,
-    get_decisions,
-    search_codebase,
     # Состояние проекта и план задачи (контекст-ядро)
     init_project_state, read_project_state, get_roadmap_item,
     update_state_section, set_item_status,
     start_item, complete_plan_step, close_item,
 ]
+
+if config.RAG_ENABLED:
+    # Семантический поиск и память по диалогу — только по явномму включению:
+    # их схемы уходят в каждый запрос модели, а хранилище тянет Chroma и эмбеддинги.
+    tools += [search_memory, get_decisions, search_codebase]
 
 
 def get_system_prompt():
@@ -103,6 +114,40 @@ def get_system_prompt():
         "TARGET_DIR": config.TARGET_DIR_NAME,
         "PROJECT_STATE": config.PROJECT_STATE_FILE,
     }
+    # Подсказки про поиск и память зависят от RAG: при выключенном RAG в промпте
+    # не должно быть ссылок на инструменты, которых модель не получит
+    if config.RAG_ENABLED:
+        values["CONTEXT_HINT"] = (
+            "Контекст ищи через search_codebase(query), затем читай нужные файлы. "
+            "Большие файлы читай порциями: read_file(path, start_line, end_line)."
+        )
+        values["MEMORY_HINT"] = ("Помни предыдущие просьбы пользователя; при необходимости "
+                                 "используй search_memory(query).")
+    else:
+        values["CONTEXT_HINT"] = (
+            "Контекст ищи через list_dir и read_file, по содержимому — команды поиска "
+            "(findstr/grep). Большие файлы читай порциями: read_file(path, start_line, end_line)."
+        )
+        values["MEMORY_HINT"] = (
+            f"Памяти диалога нет: опорные факты и решения записывай в "
+            f"{config.PROJECT_STATE_FILE} через update_state_section."
+        )
+    # Границы доступа: модели нужно знать не «старайся не выходить», а что именно
+    # закрыто и как это легально расширить — иначе она ищет обход через run_command.
+    if sandbox.enabled():
+        rw, ro = sandbox.roots()
+        extra = [f"{p} (запись)" for p in rw[1:]] + [f"{p} (только чтение)" for p in ro]
+        values["SANDBOX_HINT"] = (
+            f"Чтение и запись разрешены только внутри: {rw[0]}"
+            + (f"; дополнительно: {'; '.join(extra)}" if extra else "")
+            + ". Всё остальное закрыто на уровне инструментов, включая пути внутри команд "
+              "(run_command проверяет текст команды). Если нужен файл снаружи — не пытайся "
+              "обойти запрет, а назови пользователю каталог и попроси добавить его в "
+              f"ALLOWED_DIRS ({config.DATA_DIR / '.env'})."
+        )
+    else:
+        values["SANDBOX_HINT"] = ("Песочница отключена (SANDBOX_MODE=off): файлы и команды "
+                                  "доступны без ограничений — работай аккуратно.")
     # Простая замена, чтобы произвольные фигурные скобки в тексте не ломали шаблон
     for key, value in values.items():
         template = template.replace("{" + key + "}", str(value))
@@ -225,7 +270,8 @@ async def call_model(state: AgentState) -> dict:
                 f"compacted {CTX_INFO.get('compacted', 0)}")
     
     # Сохраняем ВАЖНЫЕ сообщения в RAG (решения, код)
-    for msg in messages[-5:]:
+    recent = messages[-5:] if config.RAG_ENABLED else []
+    for msg in recent:
         imp = _get_importance(msg)
         if imp > 0.6:
             rag.add_message(msg, imp)
@@ -319,6 +365,215 @@ def build_graph():
     
     return workflow.compile()
 
+# ===== ХОД: УЧЁТ СДЕЛАННОГО (для резюме после прерывания) =====
+class TurnLog:
+    """
+    Журнал одного хода: какие инструменты вызывались, чем закончились, что сказала модель.
+
+    Нужен дважды: после прерывания по нему печатается резюме для пользователя, и тем же
+    текстом пополняется тред, чтобы следующий ход модели продолжал работу, а не начинал
+    её заново.
+    """
+    # Аргумент, по которому вызов узнаётся в резюме (в порядке предпочтения)
+    ARG_KEYS = ("command", "path", "query", "item_id", "id", "name", "content")
+
+    def __init__(self, started: float):
+        self.started = started
+        self.steps = 0        # ходов модели
+        self.actions = []     # dict: name, arg, status, note
+        self.pending = {}     # tool_call_id -> индекс незакрытого вызова в actions
+        self.tools_used = []
+        self.full = ""        # весь текст модели за ход
+        self.reason = ""      # чем прерван: Ctrl+Break | stop | Ctrl+C
+        self.elapsed = 0.0
+        self.killed = 0       # сколько дочерних процессов пришлось убить
+
+    def step(self) -> None:
+        self.steps += 1
+
+    def add_text(self, text: str) -> None:
+        self.full += text
+
+    @classmethod
+    def _arg(cls, args: dict) -> str:
+        for key in cls.ARG_KEYS:
+            value = args.get(key)
+            if value:
+                return " ".join(str(value).split())[:60]
+        return ""
+
+    def call(self, tc: dict) -> None:
+        """Зафиксировать вызов инструмента (результата на этот момент ещё нет)."""
+        name = tc.get("name") or "?"
+        args = tc.get("args") or {}
+        note = ""
+        body = args.get("content") or args.get("new_text")
+        if name in ("write_file", "append_file", "edit_file") and body:
+            note = f"{len(str(body))} симв."
+        self.actions.append({"name": name, "arg": self._arg(args), "status": "⏳", "note": note})
+        self.tools_used.append(name)
+        if tc.get("id"):
+            self.pending[tc["id"]] = len(self.actions) - 1
+
+    def close(self, msg: ToolMessage) -> None:
+        """Закрыть вызов результатом: ⏳ больше не висит, статус = успех/ошибка."""
+        idx = self.pending.pop(getattr(msg, "tool_call_id", None), None)
+        if idx is None or idx >= len(self.actions):
+            return
+        self.actions[idx]["status"] = "✅" if _is_ok(msg.content) else "❌"
+
+    @property
+    def unfinished(self) -> list:
+        return [a for a in self.actions if a["status"] == "⏳"]
+
+    def summary(self, limit: int) -> list:
+        """Строки резюме для консоли."""
+        lines = [f"[INTERRUPT] Ход прерван ({self.reason}) на {self.elapsed:.1f}s"]
+        if self.killed:
+            lines.append(f"   ⛔ остановлено дочерних процессов: {self.killed}")
+        lines.append(f"   Шагов модели: {self.steps} · вызовов инструментов: {len(self.actions)}")
+        for a in self.actions:
+            tail = f" ({a['note']})" if a["note"] else ""
+            mark = "   ← здесь остановились" if a["status"] == "⏳" else ""
+            lines.append(f"   {a['status']} {a['name']} {a['arg']}{tail}{mark}".rstrip())
+        text = " ".join(self.full.split())
+        if text:
+            if len(text) > limit:
+                text = "…" + text[-limit:]
+            lines.append(f"   Текст модели (финальный фрагмент): {text}")
+        if self.unfinished:
+            lines.append("   Не доделано: " + ", ".join(
+                f"{a['name']} {a['arg']}".strip() for a in self.unfinished))
+        else:
+            lines.append("   Все вызовы инструментов закрыты результатами.")
+        lines.append("   Продолжайте: «продолжай» или уточните задачу — сделанное не повторяется.")
+        return lines
+
+    def note(self) -> str:
+        """Пометка в тред: модель обязана увидеть, что ход оборван и почему."""
+        done = "; ".join(
+            f"{a['name']} {a['arg']}".strip() for a in self.actions[-8:] if a["status"] != "⏳"
+        ) or "инструменты не отработали"
+        left = ", ".join(f"{a['name']} {a['arg']}".strip() for a in self.unfinished) or "нет"
+        return (f"[СИСТЕМА] Ход прерван пользователем ({self.reason}) на {self.elapsed:.0f}s. "
+                f"Уже сделано: {done}. Незакрытый вызов: {left}. "
+                f"Не начинай работу заново и не повторяй выполненные шаги: дождись указания "
+                f"пользователя и продолжай с незавершённого места.")
+
+
+# ===== ПРЕРЫВАНИЕ =====
+class InterruptController:
+    """
+    Флаги прерывания: Ctrl+Break снимает текущий ход и возвращает в диалог,
+    Ctrl+C (и SIGTERM) завершают сессию.
+
+    Обработчик сигнала только выставляет флаги — на Windows он выполняется в отдельном
+    потоке консоли, и трогать отсюда event loop нельзя. Реагирует watchdog внутри хода
+    (опрос флагов раз в INTERRUPT_POLL): loop.add_signal_handler на Windows не поддерживается.
+    """
+
+    def __init__(self):
+        self.break_requested = False
+        self.quit_requested = False
+        self.phase = "startup"   # startup | input | turn | cleanup | done
+        self.hits = 0
+
+    def on_break(self, sig=None, frame=None) -> None:
+        self.break_requested = True
+        self.hits += 1
+
+    def on_quit(self, sig=None, frame=None) -> None:
+        self.quit_requested = True
+        self.hits += 1
+
+    def begin_turn(self) -> None:
+        self.break_requested = False
+        self.quit_requested = False
+        self.phase = "turn"
+
+    def begin_input(self) -> None:
+        self.phase = "input"
+
+    def finish(self) -> None:
+        self.phase = "done"
+
+
+# ===== ВВОД ПОЛЬЗОВАТЕЛЯ =====
+class StdinReader:
+    """
+    Чтение stdin в демон-потоке с передачей строк в event loop.
+
+    Обычный run_in_executor(None, input) не годится: поток, зависший в input(), asyncio
+    не убивает, и при завершении интерпретатор ждёт его до конца — то самое зависание после
+    Ctrl+C. Демон-поток завершение не блокирует, а строки, набранные во время хода, не
+    теряются: INTERRUPT_COMMAND прерывает ход там, где терминал не передаёт Ctrl+Break.
+    """
+
+    STOP_WORDS = {config.INTERRUPT_COMMAND, "стоп", "прерви", "interrupt", "abort"}
+
+    def __init__(self, loop):
+        self.loop = loop
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.pending: deque = deque()   # набранное впрок, но не команда прерывания
+        self.eof = False
+        self.thread = threading.Thread(target=self._run, daemon=True, name="stdin-reader")
+        self.thread.start()
+
+    def _run(self) -> None:
+        while True:
+            try:
+                line = input()
+            except (EOFError, KeyboardInterrupt):
+                self.loop.call_soon_threadsafe(self._set_eof)
+                return
+            self.loop.call_soon_threadsafe(self.queue.put_nowait, line)
+
+    def _set_eof(self) -> None:
+        self.eof = True
+        self.queue.put_nowait(None)
+
+    def poll(self) -> list:
+        """Строки, накопленные, пока агент работал (ничего не блокирует)."""
+        out = []
+        while True:
+            try:
+                out.append(self.queue.get_nowait())
+            except asyncio.QueueEmpty:
+                return out
+
+    def stop_word(self) -> bool:
+        """
+        Проверить набранное во время хода: команда прерывания → True.
+        Прочее возвращается в очередь и будет прочитано как обычный ввод.
+        """
+        for line in self.poll():
+            if line is None:
+                continue
+            if line.strip().lower() in self.STOP_WORDS:
+                return True
+            self.pending.append(line)
+        return False
+
+    async def readline(self) -> Optional[str]:
+        """Следующая реплика пользователя; None — выход (Ctrl+C или EOF)."""
+        interrupt.begin_input()
+        while True:
+            if self.pending:
+                return self.pending.popleft().strip()
+            try:
+                line = await asyncio.wait_for(self.queue.get(), timeout=config.INTERRUPT_POLL)
+            except asyncio.TimeoutError:
+                if interrupt.quit_requested:
+                    return None
+                if interrupt.break_requested:
+                    # Прерывать нечего: Break на пустом промпте игнорируется
+                    interrupt.break_requested = False
+                continue
+            if line is None:
+                return None
+            return line.strip()
+
+
 # ===== АГЕНТ =====
 class ModernAgent:
     def __init__(self):
@@ -328,7 +583,7 @@ class ModernAgent:
         self.thread_id = "main"
         self.total_requests = 0
         self.start_time = datetime.now()
-        self._shutting_down = False
+        self.reader = None      # StdinReader: нужен, чтобы ловить «stop» внутри хода
     
     async def initialize(self):
         path = config.CHECKPOINT_DIR / "checkpoint.sqlite"
@@ -342,6 +597,10 @@ class ModernAgent:
         self.graph.checkpointer = self.checkpointer
         
         # CHECK: есть ли уже файлы из папки исходников в RAG
+        if not config.RAG_ENABLED:
+            print("[RAG] Отключён (RAG_ENABLED=true — включить)")
+            return True
+
         src = config.SOURCE_DIR
         if src.exists():
             stats = rag.get_stats()
@@ -356,25 +615,133 @@ class ModernAgent:
         
         return True
     
-    async def process(self, user_input: str) -> Optional[str]:
-        if self._shutting_down:
-            return None
-        
+    async def process(self, user_input: str, reader: Optional["StdinReader"] = None) -> Optional[str]:
+        """
+        Один ход: стрим графа живёт в отдельной задаче, поэтому снимается в любой момент.
+
+        Прерывание (Ctrl+Break, «stop»+Enter или Ctrl+C) убивает дочерние процессы, отменяет
+        задачу, закрывает висящие tool_calls, печатает резюме и возвращает в диалог —
+        сессия продолжается, а не завершается.
+        """
         self.total_requests += 1
         start = time.time()
 
         # Тред = активный пункт (внутренний граф задачи). Смена/закрытие пункта → смена треда.
         before_item = (load_plan().get("item_id") or "")
         self.thread_id = f"item-{before_item}" if before_item else "main"
-
         cfg = {
             "configurable": {"thread_id": self.thread_id},
             "recursion_limit": config.RECURSION_LIMIT
         }
-        
+
+        log = TurnLog(start)
+        interrupt.begin_turn()
+        task = asyncio.create_task(self._stream_turn(user_input, cfg, log))
+        reason = await self._watch_turn(task, reader)
+
+        result = None
+        try:
+            if reason:
+                await self._abort_turn(task, cfg, log, reason)
+            elif task.cancelled():
+                await self._abort_turn(task, cfg, log, "отмена задачи")
+            else:
+                result = task.result()
+        except Exception as e:
+            print(f"\n[ERROR] {str(e)[:200]}", flush=True)
+        finally:
+            await self._retire_thread(before_item)
+            interrupt.finish()
+        return result
+
+    async def _watch_turn(self, task, reader: Optional["StdinReader"]) -> str:
+        """Ждёт хода и следит за прерыванием. Пустая строка — граф завершился сам."""
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=config.INTERRUPT_POLL)
+            if done:
+                return ""
+            if interrupt.quit_requested:
+                return "Ctrl+C"
+            if interrupt.break_requested:
+                return "Ctrl+Break"
+            if reader is not None and reader.stop_word():
+                return config.INTERRUPT_COMMAND
+
+    async def _abort_turn(self, task, cfg: dict, log: TurnLog, reason: str) -> None:
+        """
+        Снимает ход: процессы → задача → тред → резюме.
+
+        Порядок важен: сначала kill_all(), чтобы поток исполнителя, зависший в
+        communicate(), освободился ДО отмены задачи. Иначе отменённый ход оставляет живые
+        npm/pytest, которые никто не дождётся — это и есть «агент подвисает на run_command».
+        """
+        interrupt.phase = "cleanup"
+        log.reason = reason
+        log.elapsed = time.time() - log.started
+        try:
+            # taskkill может тянуться секунды — не блокируем event loop
+            log.killed = await asyncio.to_thread(processes.kill_all, f"ход прерван ({reason})")
+        except Exception:
+            pass
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+        await self._repair_thread(cfg, log)
+        say("\n" + "\n".join(log.summary(config.INTERRUPT_SUMMARY_CHARS)))
+        metrics.record(False, CTX_INFO.get("tokens", 0), log.elapsed, log.tools_used,
+                       ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT) if CTX_INFO else 0,
+                       interrupted=True)
+        logger.warning(f"Turn interrupted ({reason}) after {log.elapsed:.1f}s: "
+                       f"actions={len(log.actions)}, killed={log.killed}")
+
+    async def _repair_thread(self, cfg: dict, log: TurnLog) -> None:
+        """
+        Возвращает тред в валидное состояние после обрыва.
+
+        Отмена приходит посреди узла tools: в чекпоинте уже лежит AIMessage с tool_calls,
+        а результатов нет. Такой тред следующий запрос к OpenAI-совместимому API отбивает
+        (на каждый tool_call обязан быть ответ), поэтому сироты получают отметку о
+        прерывании, а следом — служебную реплику с резюме сделанного.
+        """
+        try:
+            state = await self.graph.aget_state(cfg)
+            msgs = list((state.values or {}).get("messages", [])) if state else []
+            answered = {getattr(m, "tool_call_id", None) for m in msgs if isinstance(m, ToolMessage)}
+            orphans = []
+            for m in msgs:
+                if not isinstance(m, AIMessage):
+                    continue
+                for tc in (getattr(m, "tool_calls", None) or []):
+                    tid = tc.get("id")
+                    if not tid or tid in answered:
+                        continue
+                    answered.add(tid)
+                    orphans.append(ToolMessage(
+                        content=f"⚠️ Прервано пользователем ({log.reason}): результат не получен",
+                        tool_call_id=tid, name=tc.get("name", "") or ""))
+            note = HumanMessage(content=log.note())
+            await self.graph.aupdate_state(cfg, {"messages": orphans + [note]},
+                                           as_node="tools" if orphans else "agent")
+        except Exception as e:
+            logger.warning(f"Thread repair after interrupt failed: {type(e).__name__}: {e}")
+
+    async def _retire_thread(self, before_item: str) -> None:
+        """Если пункт закрыт/сменён за этот ход — тред задачи удаляется вместе с историей."""
+        try:
+            after_item = (load_plan().get("item_id") or "")
+            if before_item and before_item != after_item:
+                await self._delete_thread(f"item-{before_item}")
+        except Exception:
+            pass
+
+    async def _stream_turn(self, user_input: str, cfg: dict, log: TurnLog) -> Optional[str]:
+        """Стрим графа с печатью: [AI], [TOOL], индикатор окна. Прерывается отменой задачи."""
         full = ""
-        tools_used = []
         shown_ids = set()  # уже напечатанные AIMessage (по id), чтобы не дублировать и не резать
+        seen_calls = set()  # уже учтённые tool_call id (тот же вызов не должен попасть дважды)
         last_pct = None    # последний напечатанный процент заполнения окна
         turn_seq = CTX_INFO.get("seq", 0)  # статистика старше этой композиции — не из текущего хода
         emitted = False    # в этом ходе уже что-то выведено
@@ -405,49 +772,52 @@ class ModernAgent:
                 {"messages": [HumanMessage(content=user_input)], "continues": 0},
                 cfg, stream_mode="values"
             ):
-                if self._shutting_down:
-                    break
-                
                 if "messages" not in chunk:
                     continue
-                
+
                 msg = chunk["messages"][-1]
-                
 
                 if isinstance(msg, AIMessage) and str(msg.content or "").strip():
+                    log.step()
                     mid = getattr(msg, "id", None) or id(msg)
                     if mid not in shown_ids:
                         shown_ids.add(mid)
                         _emit("[AI] " if not full else "", blank=True)
                         print(str(msg.content), end="", flush=True)
                         full += str(msg.content)
+                        log.add_text(str(msg.content))
                         _show_fill()
-                
-                elif hasattr(msg, 'tool_calls') and msg.tool_calls:
+
+                # Отдельно от текста: модель вполне может вернуть и пояснение, и вызовы
+                if hasattr(msg, 'tool_calls') and msg.tool_calls:
                     for tc in msg.tool_calls:
                         name = tc.get('name', '')
-                        if name:
-                            tools_used.append(name)
-                            _emit(f"[TOOL] {name}...", blank=False)
+                        if not name or tc.get('id') in seen_calls:
+                            continue
+                        seen_calls.add(tc.get('id'))
+                        log.call(tc)
+                        _emit(f"[TOOL] {name}...", blank=False)
                         # Индикатор не вклинивается между вызовом и его результатом
-                
-                elif isinstance(msg, ToolMessage):
+
+                if isinstance(msg, ToolMessage):
+                    log.close(msg)
                     c = str(msg.content)[:50]
                     print(" [OK]" if _is_ok(c) else " [V]", end="", flush=True)
                     _show_fill()
             
             if full:
-                _emit(f"   [TIME] {time.time()-start:.1f}s", blank=False)
+                _emit(f"   [TIME] {time.time()-log.started:.1f}s", blank=False)
             else:
                 # Не молчим: ход завершился без текста (обрыв/пустой ответ после лимита продолжений)
                 _emit("[WARN] Модель не вернула текстовый результат. "
                       "Уточните запрос или разбейте задачу на части.", blank=False)
-            
+
             fill = ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT) if CTX_INFO else 0
             _show_fill(final=True)
-            metrics.record(bool(full), CTX_INFO.get("tokens", 0), time.time()-start, tools_used, fill)
+            metrics.record(bool(full), CTX_INFO.get("tokens", 0), time.time()-log.started,
+                           log.tools_used, fill)
             return full
-            
+
         except Exception as e:
             if ctx.is_context_error(e):
                 print("\n[WARN] Контекст переполнен — сжимаю окно текущего треда...")
@@ -455,15 +825,6 @@ class ModernAgent:
             else:
                 print(f"\n[ERROR] {str(e)[:200]}")
             return None
-        finally:
-            # Ребро возврата: если пункт закрыт/сменён за этот ход — удаляем тред задачи целиком
-            # (вместе с историей). Состояние и план не затрагиваются (план чистит close_item).
-            try:
-                after_item = (load_plan().get("item_id") or "")
-                if before_item and before_item != after_item:
-                    await self._delete_thread(f"item-{before_item}")
-            except Exception:
-                pass
 
     async def _delete_thread(self, thread_id: str):
         """Удаляет чекпоинты треда (историю внутреннего графа закрытого пункта)."""
@@ -502,87 +863,140 @@ class ModernAgent:
         return {**s, "uptime": str(datetime.now() - self.start_time), **r}
     
     async def close(self):
+        """Сначала снимаем дочерние процессы: иначе сироты переживают выход из сессии."""
+        try:
+            await asyncio.to_thread(processes.kill_all, "завершение сессии")
+        except Exception:
+            pass
         metrics.save()
         if self.db:
-            await self.db.close()
-        executor.shutdown(wait=True)
+            try:
+                await self.db.close()
+            except Exception:
+                pass
+        executor.shutdown(wait=False, cancel_futures=True)
 
 # ===== СИГНАЛЫ =====
-_shutdown = False
-_agent = None
+interrupt = InterruptController()
 
-def handler(sig, frame):
-    global _shutdown
-    _shutdown = True
-    if _agent:
-        _agent._shutting_down = True
 
-signal.signal(signal.SIGINT, handler)
-signal.signal(signal.SIGTERM, handler)
+def _install_signal_handlers() -> None:
+    """
+    Ctrl+Break — прервать текущий ход, Ctrl+C (SIGTERM) — выйти из сессии.
+
+    Обработчик только ставит флаги: на Windows он выполняется в отдельном потоке консоли,
+    и обращаться отсюда к event loop нельзя — watchdog внутри хода заметит флаг за
+    INTERRUPT_POLL секунд. SIGBREAK есть только на Windows; там, где терминал не передаёт
+    Ctrl+Break, резервный способ — набрать INTERRUPT_COMMAND и Enter прямо во время хода.
+    """
+    handlers = {signal.SIGINT: interrupt.on_quit, signal.SIGTERM: interrupt.on_quit}
+    break_sig = getattr(signal, "SIGBREAK", None)
+    if break_sig is not None:
+        handlers[break_sig] = interrupt.on_break
+    for sig, fn in handlers.items():
+        try:
+            signal.signal(sig, fn)
+        except (ValueError, OSError, RuntimeError) as e:
+            logger.warning(f"Signal handler {sig} not installed: {e}")
+
+def _prompt_text() -> str:
+    """Промпт ввода: пустая строка отделяет [YOU] от вывода агента."""
+    if config.CTX_INDICATOR != "off" and CTX_INFO:
+        pct = ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT)
+        return "\n\n[YOU {}%] ".format(pct)
+    return "\n\n[YOU] "
+
 
 # ===== ЗАПУСК =====
 async def main():
-    global _agent, _shutdown
+    _install_signal_handlers()
 
     print("Starting agent...")
 
     os.system('clear' if os.name != 'nt' else 'cls')
-    stats = rag.get_stats()
     print("=" * 60)
-    print("[AI] AI AGENT WITH RAG MEMORY")
+    print("[AI] AI AGENT WITH RAG MEMORY" if config.RAG_ENABLED else "[AI] AI AGENT")
     print("=" * 60)
-    print(f"[DOC] Code: {stats['code_docs']} docs | [HIST] History: {stats['memory_docs']} entries")
+    if config.RAG_ENABLED:
+        stats = rag.get_stats()
+        print(f"[DOC] Code: {stats['code_docs']} docs | [HIST] History: {stats['memory_docs']} entries")
     print(f"[MODEL] {config.MODEL_NAME}")
-    print(f"[CFG] .env: {_env_summary()}")
+    print(f"[CFG] .env: {_env_summary()} | rag={'on' if config.RAG_ENABLED else 'off'}")
+    print(f"[SANDBOX] {sandbox.startup_notice()}")
+    broad = sandbox.too_broad()
+    if broad and config.SANDBOX_MODE != "off" and not config.ALLOW_BROAD_WORK_DIR:
+        print("=" * 60)
+        print(f"[STOP] {broad}: в такой папке песочница ничего не ограничивает.")
+        print("       Запусти агента из папки проекта или согласуй явно:")
+        print("       ALLOW_BROAD_WORK_DIR=true (или SANDBOX_MODE=off).")
+        return 1
     print("=" * 60)
-    
+
     agent = ModernAgent()
-    _agent = agent
-    
+
     if not await agent.initialize():
         return 1
-    
-    print("[READY] Ready. Commands: exit | stats | reindex | help")
+
+    reader = StdinReader(asyncio.get_running_loop())
+    agent.reader = reader
+
+    print("[READY] Commands: exit | stats | reindex | help")
+    print("        Ctrl+Break — прервать ход: процессы убиты, резюме, возврат в диалог")
+    print("        Ctrl+C — выход из сессии")
+    print(f"        Если Break не доходит: наберите «{config.INTERRUPT_COMMAND}» и Enter во время хода")
     print("-" * 60)
-    
-    while not _shutdown:
+
+    while True:
+        print(_prompt_text(), end="", flush=True)
         try:
-            prompt = "\n[YOU] "
-            if config.CTX_INDICATOR != "off" and CTX_INFO:
-                pct = ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT)
-                prompt = f"\n[YOU {pct}%] "
-            user_input = await asyncio.get_event_loop().run_in_executor(
-                None, lambda: input(prompt).strip()
-            )
-            
-            if not user_input:
-                continue
-            
-            cmd = user_input.lower()
-            
-            if cmd in ["exit", "quit"]:
-                break
-            elif cmd == "stats":
-                s = agent.get_stats()
-                print(f"\n[STATS] Requests: {s['requests']} | [DOC] Code: {s['code_docs']} | [HIST] Hist: {s['memory_docs']} | окно: пик {s['max_fill']}")
-                continue
-            elif cmd == "reindex":
+            user_input = await reader.readline()
+        except (KeyboardInterrupt, EOFError):
+            user_input = None
+
+        if user_input is None:
+            # Ctrl+C или закрытие stdin: выхода сам по себе не было — выходим корректно
+            print("\n[EXIT] Выход", flush=True)
+            break
+
+        if not user_input:
+            continue
+
+        cmd = user_input.lower()
+
+        if cmd in ["exit", "quit"]:
+            break
+        elif cmd == "stats":
+            s = agent.get_stats()
+            rag_note = (f"[DOC] Code: {s['code_docs']} | [HIST] Hist: {s['memory_docs']}"
+                        if config.RAG_ENABLED else "RAG: выкл")
+            print(f"\n[STATS] Requests: {s['requests']} (прервано: {s['interrupted']}) | "
+                  f"{rag_note} | окно: пик {s['max_fill']}")
+            continue
+        elif cmd == "reindex":
+            if not config.RAG_ENABLED:
+                print("\n[RAG] Отключён (RAG_ENABLED=true — включить)")
+            else:
                 print("\n[RAG] Переиндексация...")
                 rag.index_directory(config.SOURCE_DIR, config.RAG_FILE_EXTENSIONS, force=True)
-                continue
-            elif cmd == "help":
-                print("\n[HELP] exit | stats | reindex | help")
-                continue
-            
-            await agent.process(user_input)
-            
-        except KeyboardInterrupt:
+            continue
+        elif cmd == "help":
+            print("\n[HELP] exit | stats | reindex | help")
+            print("       Ctrl+Break — прервать ход (резюме и возврат в диалог), Ctrl+C — выход")
+            print(f"       Во время хода можно напечатать «{config.INTERRUPT_COMMAND}» + Enter — то же прерывание")
+            print(f"       Песочница: {sandbox.startup_notice()}")
+            if not config.RAG_ENABLED:
+                print("       RAG выключен: поиск по коду и истории недоступен (RAG_ENABLED=true)")
+            continue
+
+        await agent.process(user_input, reader)
+
+        if interrupt.quit_requested:
+            print("\n[EXIT] Выход", flush=True)
             break
-        except EOFError:
-            break
-    
+
+    interrupt.finish()
     await agent.close()
-    print("[DONE] Completed")
+    print("\n[DONE] Completed", flush=True)
 
 if __name__ == "__main__":
     if sys.platform == 'win32':

@@ -2,28 +2,34 @@
 
 Рабочая директория = текущая (Path.cwd()). Служебные данные и проектный .env
 складываются в подпапку .mycoder внутри рабочей директории (см. config.Config).
-stdout принудительно пересобирается в UTF-8: индикатор заполнения окна ([CTX ..])
-печатает полосу из █/░ и предупреждения ⚠/‼ — без этого на консоли Windows в cp866
-они падали с UnicodeEncodeError.
+Флаги --rag / --no-rag переключают RAG на этот запуск: применяются к config
+до импорта агента, поэтому перекрывают и RAG_ENABLED из .env (проектный .env
+грузится с override=True и через os.environ флаг бы проиграл).
+stdout принудительно пересобирается в UTF-8 (utils/streams.py): индикатор заполнения
+окна ([CTX ..]) печатает полосу из █/░, а команды и резюме прерывания — ⏳/⛔/✅/⚠; без
+этого на консоли Windows в cp866 они падали с UnicodeEncodeError.
 """
 import sys
-import io
 import asyncio
 
 
-def main() -> None:
-    # Принудительная авто-flush для stdout (кириллица/эмодзи в консоли)
-    try:
-        sys.stdout = io.TextIOWrapper(
-            sys.stdout.buffer, encoding="utf-8", line_buffering=True
-        )
-        sys.stderr = io.TextIOWrapper(
-            sys.stderr.buffer, encoding="utf-8", line_buffering=True
-        )
-    except Exception:
-        pass
+def _apply_rag_flags(argv, config) -> None:
+    """--rag включает RAG, --no-rag выключает; вызывается до импорта агента."""
+    if "--rag" in argv:
+        config.RAG_ENABLED = True
+    if "--no-rag" in argv:
+        config.RAG_ENABLED = False
 
-    # Импортируем после настройки stdout, чтобы не терять вывод
+
+def main() -> None:
+    # Импортируем после настройки stdout, чтобы не терять вывод.
+    # config идёт первым: флаги применяются до импорта агента, который
+    # именно на импорте собирает список инструментов
+    from mycoder.utils.streams import ensure_utf8_streams
+    ensure_utf8_streams()
+
+    from mycoder.config import config
+    _apply_rag_flags(sys.argv[1:], config)
     from mycoder.agents.agent import main as agent_main
 
     if sys.platform == "win32":
@@ -37,7 +43,11 @@ def main() -> None:
     try:
         asyncio.run(agent_main())
     except KeyboardInterrupt:
+        # Обработчик SIGINT ставит флаг выхода; сюда доходит только Ctrl+C до
+        # установки хэндлеров (старт) — выходим по-хорошему, а не молча повисая.
         print("\nInterrupted", flush=True)
+        from mycoder.tools import processes
+        processes.kill_all("Ctrl+C при запуске")
         sys.exit(0)
     except Exception as e:
         print("Fatal error: " + str(e), flush=True)

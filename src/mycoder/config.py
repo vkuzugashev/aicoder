@@ -64,6 +64,9 @@ class Config:
     SHELL_TIMEOUT = int(os.getenv("SHELL_TIMEOUT", "120"))        # секунд по умолчанию
     MAX_CMD_OUTPUT = int(os.getenv("MAX_CMD_OUTPUT", "4000"))     # символов вывода, выше — обрезать
     ALLOW_SHELL = os.getenv("ALLOW_SHELL", "true").lower() in ("1", "true", "yes", "on")
+    # На сколько секунд дробится ожидание команды: поток освобождается чаще, поэтому
+    # прерывание/таймаут срабатывают почти сразу и печатается «⏳ выполняется Ns».
+    CMD_PROGRESS_INTERVAL = max(1, int(os.getenv("CMD_PROGRESS_INTERVAL", "10")))
     
     # Контекст: реальное окно модели (дефолт консервативный, уточняется из ответа API)
     MAX_CONTEXT = int(os.getenv("MAX_CONTEXT_TOKENS", "32768"))
@@ -84,7 +87,7 @@ class Config:
     TRIM_CALL_ARGS = os.getenv("TRIM_CALL_ARGS", "true").lower() in ("1", "true", "yes", "on")
     TRIM_KEEP_RECENT = int(os.getenv("TRIM_KEEP_RECENT", "6"))        # сколько последних вызовов не трогать
     TRIM_MIN_CHARS = int(os.getenv("TRIM_MIN_CHARS", "600"))          # значение аргумента, с которого режем
-    TRIM_EXCERPT_CHARS = int(os.getenv("TRIM_EXCERPT_CHARS", "120"))  # потолок пометки вместо тела
+    TRIM_EXCERPT_CHARS = int(os.getenv("TRIM_EXCERPT_CHARS", "140"))  # потолок пометки вместо тела (минимум 140)
     # Индикатор заполнения окна: step (на каждый шаг) | turn (итог хода) | off
     CTX_INDICATOR = os.getenv("CTX_INDICATOR", "step").strip().lower()
     CTX_BAR_WIDTH = int(os.getenv("CTX_BAR_WIDTH", "28"))
@@ -101,6 +104,8 @@ class Config:
     CLOSE_REQUIRES_CONFIRM = os.getenv("CLOSE_REQUIRES_CONFIRM", "false").lower() in ("1", "true", "yes", "on")
     
     # RAG
+    # По умолчанию выключен: Chroma и модель эмбеддингов тяжёлые, включай явно (RAG_ENABLED=true)
+    RAG_ENABLED = os.getenv("RAG_ENABLED", "false").lower() in ("1", "true", "yes", "on")
     RAG_TOP_K = int(os.getenv("RAG_TOP_K", "10"))
     RAG_CHUNK_SIZE = 2000
     RAG_CHUNK_OVERLAP = 400
@@ -127,6 +132,15 @@ class Config:
     # Авто-продолжение при обрыве ответа (finish_reason=length) или пустом финальном сообщении
     AUTO_CONTINUE = os.getenv("AUTO_CONTINUE", "true").lower() in ("1", "true", "yes", "on")
     MAX_CONTINUES = int(os.getenv("MAX_CONTINUES", "3"))   # сколько раз подряд дописывать за один ход
+
+    # Прерывание хода: Ctrl+Break (SIGBREAK) — прервать текущий ход и вернуться в диалог,
+    # Ctrl+C (SIGINT) — выход из сессии. Резервный способ без сигналов (терминалы, которые
+    # не передают Break): набрать INTERRUPT_COMMAND и Enter прямо во время хода.
+    INTERRUPT_SUMMARY_CHARS = int(os.getenv("INTERRUPT_SUMMARY_CHARS", "600"))
+    INTERRUPT_COMMAND = (os.getenv("INTERRUPT_COMMAND", "stop") or "stop").strip().lower()
+    # Период опроса флага прерывания, сек: loop.add_signal_handler на Windows не работает,
+    # поэтому сигнал только ставит флаг, а watchdog его замечает с такой задержкой.
+    INTERRUPT_POLL = max(0.05, float(os.getenv("INTERRUPT_POLL", "0.1")))
     
     # Директории
     # BASE_DIR — папка пакета (встроенные prompts, запасной .env)
@@ -150,6 +164,37 @@ class Config:
     PROJECT_STATE_FILE = DATA_DIR / "PROJECT_STATE.md"
     # Уровень 2: план текущей задачи (живёт только время выполнения пункта)
     PLAN_FILE = DATA_DIR / "active_plan.json"
+
+    # Песочница: границы доступа ИНСТРУМЕНТОВ агента к файловой системе.
+    # Вне рабочих корней запрещены и чтение, и запись; расширить доступ можно только
+    # явно (ALLOWED_DIRS / READ_ONLY_DIRS) с перезапуском. Правила в utils/sandbox.py.
+    # off — отключить проверки полностью (возврат к «работает где хочет»).
+    SANDBOX_MODE = (os.getenv("SANDBOX_MODE") or "strict").strip().lower()
+    # Дополнительные корни: "D:\\refs;E:\\libs" (чтение+запись) или "ro:D:\\Python312\\Lib"
+    # (только чтение). Разделитель — ';' (или ',' если ';' в строке нет).
+    ALLOWED_DIRS = os.getenv("ALLOWED_DIRS", "")
+    READ_ONLY_DIRS = os.getenv("READ_ONLY_DIRS", "")
+    # Glob-шаблоны, закрытые даже внутри рабочей папки (сверяются с относительным
+    # путём и с именем файла). Пустая строка = запретов нет.
+    DENY_PATTERNS = [p.strip() for p in os.getenv(
+        "DENY_PATTERNS",
+        ".git/**,.env,.env.*,*.pem,*.key,*.pfx,id_rsa*,credentials*,*.secret*"
+    ).split(",") if p.strip()]
+    # Проверять ли текст команды (run_command) на пути вне корней и редиректы.
+    CHECK_COMMANDS = os.getenv("CHECK_COMMANDS", "true").lower() in ("1", "true", "yes", "on")
+    # Inline-код интерпретаторов (python -c, powershell -Command) сканируется тем же
+    # экстрактором; base64-обёртки (-EncodedCommand) декодируются и проверяются.
+    STRICT_INTERPRETERS = os.getenv("STRICT_INTERPRETERS", "true").lower() in ("1", "true", "yes", "on")
+    # Кэш/временные файлы дочерних процессов уводятся в <.mycoder>/... , чтобы npm/pip
+    # не писали в профиль пользователя. ISOLATE_HOME подменяет HOME/USERPROFILE — по
+    # умолчанию выключено: ломает git identity и учётные данные инструментов.
+    ISOLATE_TMP = os.getenv("ISOLATE_TMP", "true").lower() in ("1", "true", "yes", "on")
+    ISOLATE_HOME = os.getenv("ISOLATE_HOME", "false").lower() in ("1", "true", "yes", "on")
+    # Рабочая папка = корень диска или домашняя папка означает «песочницы фактически нет».
+    # По умолчанию такой запуск запрещён; осознанный обход — ALLOW_BROAD_WORK_DIR=true.
+    ALLOW_BROAD_WORK_DIR = os.getenv("ALLOW_BROAD_WORK_DIR", "false").lower() in ("1", "true", "yes", "on")
+    # Журнал отказов: видно, где агент упёрся в границу, чтобы осознанно расширить доступ.
+    DENIED_LOG = LOGS_DIR / "denied.log"
 
     # Исходники и результат — сама рабочая папка (read-only отключён).
     SOURCE_DIR_NAME = os.getenv("SOURCE_DIR") or WORK_DIR.name
@@ -252,8 +297,11 @@ class Config:
         )
 
     def __init__(self):
-        for d in [self.DATA_DIR, self.CHECKPOINT_DIR, self.CHROMA_DIR,
-                  self.LOGS_DIR, self.EMBEDDINGS_DIR]:
+        dirs = [self.DATA_DIR, self.CHECKPOINT_DIR, self.LOGS_DIR]
+        if self.RAG_ENABLED:
+            # Хранилище и кэш эмбеддингов не создаём, пока RAG реально не включён
+            dirs += [self.CHROMA_DIR, self.EMBEDDINGS_DIR]
+        for d in dirs:
             d.mkdir(parents=True, exist_ok=True)
         self._seed_prompts()
 

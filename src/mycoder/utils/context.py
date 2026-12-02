@@ -79,6 +79,8 @@ def _clip_tool_outputs(messages: Sequence[BaseMessage]) -> Tuple[List[BaseMessag
 
 # По этому префиксу узнаётся уже свёрнутый вывод: повторный проход его не тронет
 COMPACT_TAG = "[микро-компакт]"
+# Аварийная ступень сжатия: тело старого вывода заменяется этой меткой
+COMPRESS_TAG = "[вывод инструмента сжат"
 # Ключи аргументов, по которым вывод опознаётся: файл, команда, запрос
 _REF_KEYS = ("path", "command", "query", "item_id", "section", "pattern")
 
@@ -163,10 +165,24 @@ def _micro_compact(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]
     return out, compacted
 
 
-# Пометка вместо тела аргумента: по префиксу узнаём уже обрезанный вызов
-TRIM_TAG = "[аргумент свёрнут"
+# Пометка вместо тела аргумента: по префиксу узнаём уже обрезанный вызов.
+# Формулировка обязана НЕ быть похожей на содержимое файла: модель видит этот текст в
+# собственной истории и может вернуть его как аргумент write_file/edit_file — тогда
+# заглушка физически попала бы в файл (реальный инцидент). Поэтому тег начинается с
+# [CONTEXT-TRIM], предупреждение стоит в начале строки (срез идёт с конца), а
+# file_tools отказывается писать payload, который таким тегом начинается.
+TRIM_TAG = "[CONTEXT-TRIM]"
+# Прежний тег: такие пометки уже лежат в сохранённых чекпоинтах — узнаём и их
+LEGACY_TRIM_TAGS = ("[аргумент свёрнут",)
+# Сколько последних записей (по путям) не сворачивать вовсе — см. _last_payload_calls
+LIVE_KEEP_PATHS = 2
 # Ключи аргументов, несущие тело (файл, фрагмент правки), а не идентификатор
 _PAYLOAD_KEYS = ("content", "new_text", "old_text", "text", "body", "append")
+
+
+def _already_trimmed(value: str) -> bool:
+    """Значение уже свёрнуто (новым или прежним тегом) — повторный проход не трогаем."""
+    return value.startswith(TRIM_TAG) or value.startswith(LEGACY_TRIM_TAGS)
 
 
 def _result_of(messages: Sequence[BaseMessage]) -> Dict[str, BaseMessage]:
@@ -184,18 +200,60 @@ def _call_succeeded(res: Any) -> bool:
     return "✅" in text
 
 
+def _args_path(tc: Any) -> str:
+    """path/dir из tool_call — по нему решаем, какое тело ещё нужно модели."""
+    args = tc.get("args") if isinstance(tc, dict) else getattr(tc, "args", None)
+    if not isinstance(args, dict):
+        return ""
+    return str(args.get("path") or args.get("dir") or "")
+
+
+def _last_payload_calls(messages: Sequence[BaseMessage],
+                        results: Dict[str, BaseMessage],
+                        max_paths: int = LIVE_KEEP_PATHS) -> Dict[str, int]:
+    """path -> позиция последнего успешного вызова с большим телом аргумента.
+
+    Такие тела не сворачиваем: файл, в который только что писали, модель чаще всего
+    продолжает править и склонна повторить именно его вызов дословно. Ограничиваем
+    список последними LIVE_KEEP_PATHS путей, иначе тело каждой из двадцати записей
+    осталось бы в окне и трим перестал бы экономить контекст.
+    """
+    last: Dict[str, int] = {}
+    for i, msg in enumerate(messages):
+        for tc in getattr(msg, "tool_calls", None) or []:
+            if not isinstance(tc, dict):
+                continue
+            args = tc.get("args")
+            if not isinstance(args, dict):
+                continue
+            path = str(args.get("path") or args.get("dir") or "")
+            if not path:
+                continue
+            big = any(isinstance(args.get(k), str) and len(args[k]) > config.TRIM_MIN_CHARS
+                      for k in _PAYLOAD_KEYS)
+            res = results.get(tc.get("id"))
+            if big and res is not None and _call_succeeded(res):
+                last[path] = i           # идём слева направо — остаётся последняя позиция
+    recent = sorted(last.items(), key=lambda kv: kv[1], reverse=True)[:max(0, max_paths)]
+    return dict(recent)
+
+
 def _trim_args(args: dict, note_limit: int) -> Tuple[dict, int]:
-    """Меняет payload-значения на пометку, идентификаторы (path/command/...) сохраняет."""
+    """Меняет payload-значения на пометку, идентификаторы (path/command/...) сохраняет.
+
+    Порядок слов важен: note_limit режет строку с конца, поэтому «это НЕ содержимое
+    файла» должно стоять в первых символах.
+    """
     path = args.get("path") or args.get("dir") or ""
     new, cut = {}, 0
     for key, value in args.items():
         if (key in _PAYLOAD_KEYS and isinstance(value, str)
                 and len(value) > config.TRIM_MIN_CHARS
-                and not value.startswith(TRIM_TAG)):
+                and not _already_trimmed(value)):
             cut += 1
-            note = f"{TRIM_TAG}: {key} {len(value)} симв., вызов выполнен"
-            if path:
-                note += f', текст в "{path}" — перечитай read_file("{path}")'
+            note = (f"{TRIM_TAG} НЕ содержимое файла: «{key}» {len(value)} симв. уже выполнен"
+                    + (f', текст в "{path}", перечитай read_file' if path
+                       else ", не повторяй этот вызов"))
             new[key] = (note[:max(0, note_limit - 1)] + "]")[:note_limit]
         else:
             new[key] = value
@@ -208,16 +266,20 @@ def _trim_call_args(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int
     вызовов инструментов: после записи тела в окне остаётся только путь и размер.
     id/name/type и порядок вызовов не меняются, поэтому пары tool_calls/результат
     и валидность запроса остаются целыми. Не трогаются вызовы без результата,
-    неудачные и последние TRIM_KEEP_RECENT. Возвращает число изменённых сообщений.
+    неудачные, последние TRIM_KEEP_RECENT и последняя запись в каждый файл
+    (_last_payload_calls): её тело ещё нужно, и его модель склонна повторить.
+    Возвращает число изменённых сообщений.
     """
     if not config.TRIM_CALL_ARGS:
         return list(messages), 0
     keep = max(0, config.TRIM_KEEP_RECENT)
     results = _result_of(messages)
+    live = _last_payload_calls(messages, results)
     positions = [i for i, m in enumerate(messages)
                  if isinstance(m, AIMessage) and (getattr(m, "tool_calls", None) or [])]
     stale = positions[:-keep] if keep else positions
-    limit = max(20, config.TRIM_EXCERPT_CHARS)
+    # Пометка должна целиком уместить предупреждение, путь и инструкцию перечитать
+    limit = max(140, config.TRIM_EXCERPT_CHARS)
 
     out = list(messages)
     trimmed = 0
@@ -235,6 +297,9 @@ def _trim_call_args(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int
             res = results.get(tc.get("id"))
             if not isinstance(args, dict) or res is None or not _call_succeeded(res):
                 calls.append(tc)
+                continue
+            if live.get(_args_path(tc)) == i:
+                calls.append(tc)            # свежайшее тело этого файла оставляем целым
                 continue
             new_args, cut = _trim_args(args, limit)
             if cut:

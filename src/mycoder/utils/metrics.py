@@ -11,6 +11,8 @@ class Metrics:
         self.requests = 0
         self.success = 0
         self.failed = 0
+        self.interrupted = 0
+        self.denied = 0            # отказов песочницы (пути/команды вне рабочей папки)
         self.total_tokens = 0
         self.max_fill = 0
         self.tools_used = defaultdict(int)
@@ -18,9 +20,12 @@ class Metrics:
         self.response_times = []
     
     def record(self, success: bool, tokens: int, time: float, tools: list = None,
-               fill: int = 0):
+               fill: int = 0, interrupted: bool = False):
         self.requests += 1
-        if success:
+        if interrupted:
+            # Прерванный ход не успех и не провал модели: учитываем отдельно
+            self.interrupted += 1
+        elif success:
             self.success += 1
         else:
             self.failed += 1
@@ -36,6 +41,8 @@ class Metrics:
         return {
             "requests": self.requests,
             "success_rate": f"{self.success/self.requests*100:.1f}%" if self.requests else "0%",
+            "interrupted": self.interrupted,
+            "denied": self.denied,
             "total_tokens": f"{self.total_tokens:,}",
             "max_fill": f"{self.max_fill}%",
             "avg_time": f"{avg_time:.2f}s",

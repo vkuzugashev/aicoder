@@ -12,17 +12,20 @@ class Metrics:
         self.success = 0
         self.failed = 0
         self.total_tokens = 0
+        self.max_fill = 0
         self.tools_used = defaultdict(int)
         self.start_time = datetime.now()
         self.response_times = []
     
-    def record(self, success: bool, tokens: int, time: float, tools: list = None):
+    def record(self, success: bool, tokens: int, time: float, tools: list = None,
+               fill: int = 0):
         self.requests += 1
         if success:
             self.success += 1
         else:
             self.failed += 1
         self.total_tokens += tokens
+        self.max_fill = max(self.max_fill, int(fill or 0))
         self.response_times.append(time)
         if tools:
             for t in tools:
@@ -34,6 +37,7 @@ class Metrics:
             "requests": self.requests,
             "success_rate": f"{self.success/self.requests*100:.1f}%" if self.requests else "0%",
             "total_tokens": f"{self.total_tokens:,}",
+            "max_fill": f"{self.max_fill}%",
             "avg_time": f"{avg_time:.2f}s",
             "tools": dict(self.tools_used)
         }

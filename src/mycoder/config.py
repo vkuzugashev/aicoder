@@ -80,6 +80,15 @@ class Config:
     COMPACT_EXCERPT_CHARS = int(os.getenv("COMPACT_EXCERPT_CHARS", "700"))   # потолок замены
     COMPACT_HEAD_LINES = int(os.getenv("COMPACT_HEAD_LINES", "3"))           # строк с начала
     COMPACT_TAIL_LINES = int(os.getenv("COMPACT_TAIL_LINES", "2"))           # строк с конца
+    # Аргументы записи в ходах модели: тело файла после успешной записи не нужно держать в окне
+    TRIM_CALL_ARGS = os.getenv("TRIM_CALL_ARGS", "true").lower() in ("1", "true", "yes", "on")
+    TRIM_KEEP_RECENT = int(os.getenv("TRIM_KEEP_RECENT", "6"))        # сколько последних вызовов не трогать
+    TRIM_MIN_CHARS = int(os.getenv("TRIM_MIN_CHARS", "600"))          # значение аргумента, с которого режем
+    TRIM_EXCERPT_CHARS = int(os.getenv("TRIM_EXCERPT_CHARS", "120"))  # потолок пометки вместо тела
+    # Индикатор заполнения окна: step (на каждый шаг) | turn (итог хода) | off
+    CTX_INDICATOR = os.getenv("CTX_INDICATOR", "step").strip().lower()
+    CTX_BAR_WIDTH = int(os.getenv("CTX_BAR_WIDTH", "28"))
+    CTX_WARN_PERCENT = int(os.getenv("CTX_WARN_PERCENT", "80"))
     # Потолок одного вывода инструмента, попадающего в историю
     MAX_TOOL_OUTPUT = int(os.getenv("MAX_TOOL_OUTPUT", "8000"))
 

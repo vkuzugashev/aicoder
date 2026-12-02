@@ -6,6 +6,7 @@
   0. обрезка чрезмерно длинных выводов инструментов;
   0.5 микро-компакт: старый раздутый вывод сворачивается до ссылки на вызов
      и пары строк сути (постановка и ходы модели не затрагиваются);
+  0.6 аргументы записи в старых ходах: тело файла заменяется путём и размером;
   1. сжатие остальных старых ToolMessage на месте (пары с AIMessage сохраняются);
   2. вытеснение самых старых сообщений целиком.
 """
@@ -162,6 +163,116 @@ def _micro_compact(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]
     return out, compacted
 
 
+# Пометка вместо тела аргумента: по префиксу узнаём уже обрезанный вызов
+TRIM_TAG = "[аргумент свёрнут"
+# Ключи аргументов, несущие тело (файл, фрагмент правки), а не идентификатор
+_PAYLOAD_KEYS = ("content", "new_text", "old_text", "text", "body", "append")
+
+
+def _result_of(messages: Sequence[BaseMessage]) -> Dict[str, BaseMessage]:
+    """tool_call_id -> сообщение с результатом (последнее по этому id)."""
+    out: Dict[str, BaseMessage] = {}
+    for m in messages:
+        if isinstance(m, ToolMessage):
+            out[m.tool_call_id] = m
+    return out
+
+
+def _call_succeeded(res: Any) -> bool:
+    """Сворачиваем только явно успешные вызовы: результат помечен ✅, как в _is_ok."""
+    text = res.content if isinstance(res.content, str) else str(res.content)
+    return "✅" in text
+
+
+def _trim_args(args: dict, note_limit: int) -> Tuple[dict, int]:
+    """Меняет payload-значения на пометку, идентификаторы (path/command/...) сохраняет."""
+    path = args.get("path") or args.get("dir") or ""
+    new, cut = {}, 0
+    for key, value in args.items():
+        if (key in _PAYLOAD_KEYS and isinstance(value, str)
+                and len(value) > config.TRIM_MIN_CHARS
+                and not value.startswith(TRIM_TAG)):
+            cut += 1
+            note = f"{TRIM_TAG}: {key} {len(value)} симв., вызов выполнен"
+            if path:
+                note += f', текст в "{path}" — перечитай read_file("{path}")'
+            new[key] = (note[:max(0, note_limit - 1)] + "]")[:note_limit]
+        else:
+            new[key] = value
+    return new, cut
+
+
+def _trim_call_args(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]:
+    """
+    Сворачивает тело аргументов (текст файла, фрагмент правки) у старых успешных
+    вызовов инструментов: после записи тела в окне остаётся только путь и размер.
+    id/name/type и порядок вызовов не меняются, поэтому пары tool_calls/результат
+    и валидность запроса остаются целыми. Не трогаются вызовы без результата,
+    неудачные и последние TRIM_KEEP_RECENT. Возвращает число изменённых сообщений.
+    """
+    if not config.TRIM_CALL_ARGS:
+        return list(messages), 0
+    keep = max(0, config.TRIM_KEEP_RECENT)
+    results = _result_of(messages)
+    positions = [i for i, m in enumerate(messages)
+                 if isinstance(m, AIMessage) and (getattr(m, "tool_calls", None) or [])]
+    stale = positions[:-keep] if keep else positions
+    limit = max(20, config.TRIM_EXCERPT_CHARS)
+
+    out = list(messages)
+    trimmed = 0
+    for i in stale:
+        msg = out[i]
+        calls, changed = [], False
+        for tc in msg.tool_calls:
+            if not isinstance(tc, dict):
+                try:
+                    tc = dict(tc)
+                except Exception:
+                    calls.append(tc)
+                    continue
+            args = tc.get("args")
+            res = results.get(tc.get("id"))
+            if not isinstance(args, dict) or res is None or not _call_succeeded(res):
+                calls.append(tc)
+                continue
+            new_args, cut = _trim_args(args, limit)
+            if cut:
+                calls.append({**tc, "args": new_args})
+                changed = True
+            else:
+                calls.append(tc)
+        if changed:
+            out[i] = msg.model_copy(update={"tool_calls": calls})
+            trimmed += 1
+    return out, trimmed
+
+
+def _breakdown(messages: List[BaseMessage], tools: Optional[list] = None) -> Dict[str, int]:
+    """Из чего сложено окно: тело выводов и аргументы вызовов считаются раздельно."""
+    parts = {"human": 0, "ai_text": 0, "call_args": 0, "tool_out": 0, "schemas": 0}
+    for m in messages:
+        if isinstance(m, ToolMessage):
+            parts["tool_out"] += _approx_count([m])
+        elif isinstance(m, HumanMessage):
+            parts["human"] += _approx_count([m])
+        elif isinstance(m, AIMessage):
+            calls = getattr(m, "tool_calls", None) or []
+            if not calls:
+                parts["ai_text"] += _approx_count([m])
+                continue
+            bare = m.model_copy(update={"tool_calls": [], "invalid_tool_calls": []})
+            text = _approx_count([bare])
+            parts["ai_text"] += text
+            parts["call_args"] += max(0, _approx_count([m]) - text)
+        else:
+            parts["ai_text"] += _approx_count([m])
+    if tools:
+        parts["schemas"] = _approx_count([], tools)
+    parts["total"] = sum(parts.values())
+    return parts
+
+
 def _compress_old_tool_outputs(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]:
     """Заменяет тело старых выводов инструментов маркером, не трогая структуру диалога."""
     keep = max(0, config.KEEP_RECENT_TOOL_OUTPUTS)
@@ -230,6 +341,7 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
         tail = tail[-max_count:]
     tail, clipped = _clip_tool_outputs(tail)
     tail, compacted = _micro_compact(tail)
+    tail, trimmed = _trim_call_args(tail)
 
     # Последний запрос пользователя должен остаться в контексте
     last_human = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
@@ -273,8 +385,10 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
         "tokens": tokens,
         "clipped": clipped,
         "compacted": compacted,
+        "trimmed": trimmed,
         "compressed": compressed,
         "dropped": dropped,
+        "parts": _breakdown(tail, tools),
     }
     return tail, stats
 
@@ -300,4 +414,66 @@ def budget_for(system_tokens: int, max_context: Optional[int] = None) -> int:
     """Сколько токенов остаётся на окно диалога при данном системном блоке."""
     limit = config.MAX_CONTEXT if max_context is None else max_context
     return max(512, limit - system_tokens - config.MAX_TOKENS - config.CONTEXT_SAFETY)
+
+
+# ===== ИНДИКАТОР ЗАПОЛНЕНИЯ ОКНА =====
+
+def fill_percent(used: int, limit: int) -> int:
+    """Процент заполнения от реального лимита окна модели."""
+    if not limit or limit <= 0:
+        return 0
+    return int(round(100 * max(0, int(used)) / int(limit)))
+
+
+def format_bar(pct: int, width: int = 0) -> str:
+    """Полоса заполнения; ширина берётся из CTX_BAR_WIDTH."""
+    width = width or max(8, config.CTX_BAR_WIDTH)
+    filled = max(0, min(width, int(round(width * min(max(0, pct), 100) / 100))))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _k(value: float) -> str:
+    value = int(value)
+    return f"{value / 1000:.1f}k" if value >= 1000 else str(value)
+
+
+def request_tokens(info: Dict[str, Any]) -> int:
+    """Размер запроса: системный блок + окно + схемы инструментов (или факт из API)."""
+    if info.get("real"):
+        return int(info["real"])
+    parts = info.get("parts") or {}
+    return int(info.get("tokens", 0)) + int(info.get("system", 0)) + int(parts.get("schemas", 0))
+
+
+def describe_fill(info: Dict[str, Any], limit: int = 0) -> str:
+    """
+    Одна строка индикатора: насколько заполнено окно и из чего оно сложилось.
+    Фактический input_tokens из ответа модели точнее оценки, поэтому при наличии
+    используется он; оценка помечается префиксом ~.
+    """
+    limit = int(limit or config.MAX_CONTEXT)
+    used = request_tokens(info)
+    pct = fill_percent(used, limit)
+    parts = info.get("parts") or {}
+    seg = [f"[CTX {pct}%] {format_bar(pct)}", ("~" if not info.get("real") else "") + f"{_k(used)}/{_k(limit)}"]
+    for key, label in (("system", "система"), ("schemas", "схемы"),
+                       ("call_args", "аргументы"), ("tool_out", "выводы"),
+                       ("ai_text", "модель"), ("human", "постановка")):
+        value = int(info.get(key, 0) if key == "system" else parts.get(key, 0))
+        if value:
+            seg.append(f"{label} {_k(value)}")
+    if info.get("kept") is not None:
+        seg.append(f"окно {info['kept']}/{info['total']}")
+    for key, label in (("clipped", "срезано"), ("compacted", "компакт"),
+                       ("trimmed", "обрезано"), ("compressed", "сжато"),
+                       ("dropped", "вытеснено")):
+        if info.get(key):
+            seg.append(f"{label} {info[key]}")
+    line = " · ".join(seg)
+    if pct >= 100 or info.get("dropped"):
+        return line + "  ‼ окно на пределе"
+    if pct >= config.CTX_WARN_PERCENT:
+        return line + "  ⚠ близко к пределу"
+    return line
+
 

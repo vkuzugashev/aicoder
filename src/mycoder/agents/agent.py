@@ -193,7 +193,8 @@ def _get_importance(msg: BaseMessage) -> float:
 CTX_INFO: dict = {}
 
 
-def _compose_window(messages: list, system_msg: SystemMessage, budget: int) -> list:
+def _compose_window(messages: list, system_msg: SystemMessage, budget: int,
+                    system_tokens: int = 0) -> list:
     """
     Собирает запрос модели: системный блок + окно диалога, вписанное в budget токенов.
     Структура диалога сохраняется: окно не начинается с ToolMessage без своей пары,
@@ -201,6 +202,8 @@ def _compose_window(messages: list, system_msg: SystemMessage, budget: int) -> l
     """
     window, stats = ctx.fit_window(messages, budget, config.KEEP_LAST_MESSAGES, tools)
     stats["budget"] = budget
+    stats["system"] = system_tokens
+    stats["limit"] = config.MAX_CONTEXT
     CTX_INFO.clear()
     CTX_INFO.update(stats)
     return [system_msg] + window
@@ -212,7 +215,7 @@ async def call_model(state: AgentState) -> dict:
     system_msg = SystemMessage(content=_build_system_context())
     system_tokens = ctx.count_tokens([system_msg])
     budget = ctx.budget_for(system_tokens)
-    minimal = _compose_window(messages, system_msg, budget)
+    minimal = _compose_window(messages, system_msg, budget, system_tokens)
 
     logger.info(f"Context: {len(messages)}->{CTX_INFO['kept']} messages, "
                 f"{CTX_INFO['tokens']:,}/{budget:,} tokens (system {system_tokens:,}), "
@@ -236,7 +239,7 @@ async def call_model(state: AgentState) -> dict:
     last_error = None
     for factor in (1.0, 0.6, 0.35):
         if factor != 1.0:
-            minimal = _compose_window(messages, system_msg, int(budget * factor))
+            minimal = _compose_window(messages, system_msg, int(budget * factor), system_tokens)
         try:
             response = await _invoke_model(minimal)
             break
@@ -252,6 +255,12 @@ async def call_model(state: AgentState) -> dict:
     if response is None:
         logger.error(f"Model call failed: {type(last_error).__name__}: {last_error}", exc_info=True)
         return {"messages": [AIMessage(content=f"ERROR: {type(last_error).__name__}: {str(last_error)[:300]}")]}
+
+    # Фактический размер запроса из ответа API точнее нашей оценки — дальше показываем его
+    usage = getattr(response, "usage_metadata", None) or {}
+    if usage.get("input_tokens"):
+        CTX_INFO["real"] = int(usage["input_tokens"])
+        logger.info(f"Context fill: {ctx.describe_fill(CTX_INFO)}")
 
     # Авто-продолжение: если ответ оборвался по лимиту токенов или пустой
     # и при этом нет вызовов инструментов — подталкиваем модель дописать, а не молча завершаем ход.
@@ -364,6 +373,7 @@ class ModernAgent:
         full = ""
         tools_used = []
         shown_ids = set()  # уже напечатанные AIMessage (по id), чтобы не дублировать и не резать
+        last_ctx = None   # последняя напечатанная строка индикатора
         
         try:
             async for chunk in self.graph.astream(
@@ -400,6 +410,13 @@ class ModernAgent:
                 elif isinstance(msg, ToolMessage):
                     c = str(msg.content)[:50]
                     print(" [OK]" if _is_ok(c) else " [V]", end="", flush=True)
+
+                # Индикатор заполнения окна: строка печатается только при изменении чисел
+                if config.CTX_INDICATOR == "step" and CTX_INFO:
+                    line = ctx.describe_fill(CTX_INFO)
+                    if line != last_ctx:
+                        last_ctx = line
+                        print(f"\n   {line}", flush=True)
             
             if full:
                 print(f"\n   [TIME] {time.time()-start:.1f}s")
@@ -408,14 +425,12 @@ class ModernAgent:
                 print("\n[WARN] Модель не вернула текстовый результат. "
                       "Уточните запрос или разбейте задачу на части.")
             
-            if CTX_INFO:
-                print(f"   [CTX] {CTX_INFO['tokens']:,}/{CTX_INFO.get('budget', config.MAX_CONTEXT):,} токенов | "
-                      f"окно {CTX_INFO['kept']} из {CTX_INFO['total']}"
-                      + (f" | срезано {CTX_INFO['clipped']}" if CTX_INFO.get('clipped') else "")
-                      + (f" | микро-компакт {CTX_INFO['compacted']}" if CTX_INFO.get("compacted") else "")
-                      + (f" | сжато {CTX_INFO['compressed']}" if CTX_INFO.get('compressed') else "")
-                      + (f" | вытеснено {CTX_INFO['dropped']}" if CTX_INFO.get('dropped') else ""))
-            metrics.record(bool(full), CTX_INFO.get("tokens", 0), time.time()-start, tools_used)
+            fill = ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT) if CTX_INFO else 0
+            if CTX_INFO and config.CTX_INDICATOR != "off":
+                line = ctx.describe_fill(CTX_INFO)
+                if line != last_ctx:
+                    print(f"   {line}", flush=True)
+            metrics.record(bool(full), CTX_INFO.get("tokens", 0), time.time()-start, tools_used, fill)
             return full
             
         except Exception as e:
@@ -517,8 +532,12 @@ async def main():
     
     while not _shutdown:
         try:
+            prompt = "\n[YOU] "
+            if config.CTX_INDICATOR != "off" and CTX_INFO:
+                pct = ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT)
+                prompt = f"\n[YOU {pct}%] "
             user_input = await asyncio.get_event_loop().run_in_executor(
-                None, lambda: input("\n[YOU] ").strip()
+                None, lambda: input(prompt).strip()
             )
             
             if not user_input:
@@ -530,7 +549,7 @@ async def main():
                 break
             elif cmd == "stats":
                 s = agent.get_stats()
-                print(f"\n[STATS] Requests: {s['requests']} | [DOC] Code: {s['code_docs']} | [HIST] Hist: {s['memory_docs']}")
+                print(f"\n[STATS] Requests: {s['requests']} | [DOC] Code: {s['code_docs']} | [HIST] Hist: {s['memory_docs']} | окно: пик {s['max_fill']}")
                 continue
             elif cmd == "reindex":
                 print("\n[RAG] Переиндексация...")

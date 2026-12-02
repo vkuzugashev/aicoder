@@ -204,8 +204,11 @@ def _compose_window(messages: list, system_msg: SystemMessage, budget: int,
     stats["budget"] = budget
     stats["system"] = system_tokens
     stats["limit"] = config.MAX_CONTEXT
+    # Номер композиции: по нему вывод отличает свежую статистику от прошлого хода
+    seq = CTX_INFO.get("seq", 0) + 1
     CTX_INFO.clear()
     CTX_INFO.update(stats)
+    CTX_INFO["seq"] = seq
     return [system_msg] + window
 
 async def call_model(state: AgentState) -> dict:
@@ -369,11 +372,33 @@ class ModernAgent:
             "recursion_limit": config.RECURSION_LIMIT
         }
         
-        print()
         full = ""
         tools_used = []
         shown_ids = set()  # уже напечатанные AIMessage (по id), чтобы не дублировать и не резать
-        last_ctx = None   # последняя напечатанная строка индикатора
+        last_pct = None    # последний напечатанный процент заполнения окна
+        turn_seq = CTX_INFO.get("seq", 0)  # статистика старше этой композиции — не из текущего хода
+        emitted = False    # в этом ходе уже что-то выведено
+
+        def _emit(text: str, blank: bool = True) -> None:
+            """Печать блока: перед первым выводом хода пустая строка, blank добавляет её и далее."""
+            nonlocal emitted
+            lead = "\n" if not emitted else ("\n\n" if blank else "\n")
+            print(lead + text, end="", flush=True)
+            emitted = True
+
+        def _show_fill(final: bool = False) -> None:
+            """Служебная строка индикатора: свежий запрос и изменившийся процент."""
+            nonlocal last_pct
+            mode = config.CTX_INDICATOR
+            if mode == "off" or (mode != "step" and not final):
+                return
+            if not CTX_INFO or CTX_INFO.get("seq", 0) <= turn_seq:
+                return
+            pct = ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT)
+            if pct == last_pct:
+                return
+            last_pct = pct
+            _emit(f"   {ctx.describe_fill(CTX_INFO)}", blank=False)
         
         try:
             async for chunk in self.graph.astream(
@@ -393,43 +418,33 @@ class ModernAgent:
                     mid = getattr(msg, "id", None) or id(msg)
                     if mid not in shown_ids:
                         shown_ids.add(mid)
-                        if full:
-                            print("\n", end="", flush=True)
-                        else:
-                            print("[AI] ", end="", flush=True)
+                        _emit("[AI] " if not full else "", blank=True)
                         print(str(msg.content), end="", flush=True)
                         full += str(msg.content)
+                        _show_fill()
                 
                 elif hasattr(msg, 'tool_calls') and msg.tool_calls:
                     for tc in msg.tool_calls:
                         name = tc.get('name', '')
                         if name:
                             tools_used.append(name)
-                            print(f"\n[TOOL] {name}...", end="", flush=True)
+                            _emit(f"[TOOL] {name}...", blank=False)
+                        # Индикатор не вклинивается между вызовом и его результатом
                 
                 elif isinstance(msg, ToolMessage):
                     c = str(msg.content)[:50]
                     print(" [OK]" if _is_ok(c) else " [V]", end="", flush=True)
-
-                # Индикатор заполнения окна: строка печатается только при изменении чисел
-                if config.CTX_INDICATOR == "step" and CTX_INFO:
-                    line = ctx.describe_fill(CTX_INFO)
-                    if line != last_ctx:
-                        last_ctx = line
-                        print(f"\n   {line}", flush=True)
+                    _show_fill()
             
             if full:
-                print(f"\n   [TIME] {time.time()-start:.1f}s")
+                _emit(f"   [TIME] {time.time()-start:.1f}s", blank=False)
             else:
                 # Не молчим: ход завершился без текста (обрыв/пустой ответ после лимита продолжений)
-                print("\n[WARN] Модель не вернула текстовый результат. "
-                      "Уточните запрос или разбейте задачу на части.")
+                _emit("[WARN] Модель не вернула текстовый результат. "
+                      "Уточните запрос или разбейте задачу на части.", blank=False)
             
             fill = ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT) if CTX_INFO else 0
-            if CTX_INFO and config.CTX_INDICATOR != "off":
-                line = ctx.describe_fill(CTX_INFO)
-                if line != last_ctx:
-                    print(f"   {line}", flush=True)
+            _show_fill(final=True)
             metrics.record(bool(full), CTX_INFO.get("tokens", 0), time.time()-start, tools_used, fill)
             return full
             

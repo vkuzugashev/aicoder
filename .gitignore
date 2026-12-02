@@ -47,6 +47,7 @@ data/
 *.log
 
 workdir/
+runtime/
 
 # MyCoder runtime (всё служебное живёт внутри .mycoder)
 .mycoder/

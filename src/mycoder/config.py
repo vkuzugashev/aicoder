@@ -1,4 +1,6 @@
 """Конфигурация агента"""
+import hashlib
+import json
 import os
 import shutil
 from pathlib import Path
@@ -109,16 +111,85 @@ class Config:
         bundled = self.BASE_DIR / "prompts" / name
         return bundled.read_text(encoding="utf-8")
 
+    @staticmethod
+    def _sha256(path: Path) -> str:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+    @property
+    def _seed_manifest(self) -> Path:
+        return self.PROMPTS_DIR / ".seed.json"
+
+    def _load_seed_manifest(self) -> dict:
+        mf = self._seed_manifest
+        if mf.exists():
+            try:
+                data = json.loads(mf.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+        return {}
+
     def _seed_prompts(self):
-        """Копирует встроенные промпты в .mycoder/prompts, не перезаписывая правки пользователя."""
+        """Синхронизирует .mycoder/prompts со встроенными, не затирая ручные правки.
+
+        Манифест .seed.json хранит хэш встроенного файла на момент копирования,
+        поэтому устаревание копии перестаёт быть незаметным:
+          - копию не правили  -> обновляем до версии из пакета;
+          - копию правили     -> не трогаем, но предупреждаем;
+          - копии нет          -> создаём;
+          - копия от старой версии без манифеста -> сохраняем её как <name>.old и обновляем.
+        """
         self.PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
         bundled = self.BASE_DIR / "prompts"
-        if bundled.exists():
-            for src in bundled.iterdir():
-                if src.is_file():
-                    dst = self.PROMPTS_DIR / src.name
-                    if not dst.exists():          # существующие (редактированные) не трогаем
-                        shutil.copy2(src, dst)
+        if not bundled.exists():
+            return
+
+        manifest = self._load_seed_manifest()
+        for src in bundled.iterdir():
+            if not src.is_file():
+                continue
+            dst = self.PROMPTS_DIR / src.name
+            src_hash = self._sha256(src)
+
+            if not dst.exists():
+                shutil.copy2(src, dst)
+                manifest[src.name] = src_hash
+                continue
+
+            dst_hash = self._sha256(dst)
+            seeded_hash = manifest.get(src.name)
+
+            if seeded_hash is None:
+                # Копия создана версией без манифеста: эталон неизвестен,
+                # отличить правку от устаревания нельзя -> бережём копию и обновляем.
+                if dst_hash != src_hash:
+                    backup = dst.with_name(dst.name + ".old")
+                    shutil.copy2(dst, backup)
+                    print(f"[WARN] Промпт '{src.name}' устарел и заменён версией из пакета; "
+                          f"прежняя копия сохранена как '{backup.name}'")
+                shutil.copy2(src, dst)
+                manifest[src.name] = src_hash
+                continue
+
+            if dst_hash == src_hash:
+                manifest[src.name] = src_hash
+                continue
+
+            if dst_hash == seeded_hash:
+                # Не редактировалось вручную -> безопасно подтягиваем актуальную версию
+                shutil.copy2(src, dst)
+                manifest[src.name] = src_hash
+                print(f"[INFO] Промпт '{src.name}' обновлён до версии из пакета")
+            else:
+                # Копия отличается и от пакета, и от эталона -> правил человек.
+                # Тревожимся только если встроенная версия реально ушла вперёд.
+                if src_hash != seeded_hash:
+                    print(f"[WARN] Промпт '{src.name}' изменён вручную и ОТСТАЛ от версии пакета. "
+                          f"Встроенный вариант: {src}. Обновите копию или удалите её.")
+
+        self._seed_manifest.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
 
     def __init__(self):
         for d in [self.DATA_DIR, self.CHECKPOINT_DIR, self.CHROMA_DIR,

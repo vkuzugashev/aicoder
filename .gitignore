@@ -47,3 +47,14 @@ data/
 *.log
 
 workdir/
+
+# MyCoder runtime (всё служебное живёт внутри .mycoder)
+.mycoder/
+
+# Те же артефакты в корне: chroma.sqlite3 не ловится правилом *.sqlite
+checkpoints/
+chroma_db/
+embeddings_cache/
+*.sqlite3
+*.safetensors
+*.bin

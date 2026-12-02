@@ -2,7 +2,8 @@ import subprocess
 
 from langchain_core.tools import tool
 
-from tools.file_tools import WORK_DIR, _safe_path
+from ..config import config
+from .file_tools import WORK_DIR, _safe_path
 
 
 @tool
@@ -81,3 +82,57 @@ def npm_build(path: str, options: str = ''):
     
     except Exception as e:
         return f"❌ Ошибка: {str(e)}"
+
+
+@tool
+def run_command(command: str, path: str = "", timeout: int = 0) -> str:
+    """
+    Выполняет shell-команду в рабочей директории и возвращает результат.
+    Параметры:
+    - command: строка команды (python --version, git status, pytest -q, node x.js, pip install ...).
+    - path: подпапка внутри рабочей (cwd); пусто = корень рабочей папки проекта.
+    - timeout: секунд ожидания; 0 = значение по умолчанию (SHELL_TIMEOUT).
+    Возвращает код возврата и вывод (stdout+stderr), обрезанный до лимита.
+    Не запускай интерактивные/бесконечные процессы (dev-серверы, --watch) без небольшого timeout.
+    """
+    if not config.ALLOW_SHELL:
+        return "❌ Запуск команд отключён (ALLOW_SHELL=false)."
+    if not command or not command.strip():
+        return "❌ Пустая команда."
+
+    try:
+        cwd = _safe_path(path, WORK_DIR) if path else WORK_DIR
+    except PermissionError as e:
+        return f"❌ {e}"
+
+    t = timeout if timeout and timeout > 0 else config.SHELL_TIMEOUT
+
+    try:
+        result = subprocess.run(
+            command,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=t,
+            cwd=str(cwd),
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return f"❌ Таймаут: команда превысила {t}s: {command}"
+    except FileNotFoundError as e:
+        return f"❌ Команда не найдена: {e}"
+    except Exception as e:
+        return f"❌ Ошибка выполнения: {e}"
+
+    out = result.stdout or ""
+    err = result.stderr or ""
+    combined = (out + ("\n" if out and err else "") + err).strip() or "(нет вывода)"
+
+    limit = config.MAX_CMD_OUTPUT
+    if len(combined) > limit:
+        combined = combined[:limit] + f"\n…[вывод обрезан, всего {len(combined)} симв.]"
+
+    status = "✅ exit 0" if result.returncode == 0 else f"⚠️ exit {result.returncode}"
+    print(f"🖥️ run_command: {command}  (cwd={cwd})")
+    return f"{status}\n$ {command}\n{combined}"

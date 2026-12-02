@@ -4,6 +4,8 @@ from datetime import datetime
 from collections import defaultdict
 from pathlib import Path
 
+from ..config import config
+
 class Metrics:
     def __init__(self):
         self.requests = 0
@@ -38,7 +40,8 @@ class Metrics:
     
     def save(self, path: str = None):
         if path is None:
-            path = f"logs/metrics_{datetime.now():%Y%m%d_%H%M%S}.json"
+            path = str(config.LOGS_DIR / f"metrics_{datetime.now():%Y%m%d_%H%M%S}.json")
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(self.stats(), f, indent=2, ensure_ascii=False)
 

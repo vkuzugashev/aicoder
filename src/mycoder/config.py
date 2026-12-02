@@ -1,0 +1,130 @@
+"""Конфигурация агента"""
+import os
+import shutil
+from pathlib import Path
+from dotenv import load_dotenv
+
+# .env: сначала в рабочей директории (CWD), затем рядом с пакетом
+_HERE = Path(__file__).resolve().parent
+load_dotenv(Path.cwd() / ".env")
+load_dotenv(_HERE / ".env")
+
+class Config:
+    # API
+    MODEL_NAME = os.getenv("MODEL_NAME", "")
+    MODEL_URL = os.getenv("MODEL_URL", "https://foundation-models.api.cloud.ru/v1")
+    API_KEY = os.getenv("API_KEY", "")
+    
+    # Модель
+    TEMPERATURE = float(os.getenv("TEMPERATURE", "0.5"))
+    MAX_TOKENS = int(os.getenv("MAX_TOKENS_RESPONSE", "4096"))
+    TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "120"))
+
+    # Лимиты инструментов работы с файлами (учёт малого лимита ответа модели)
+    MAX_READ_LINES = int(os.getenv("MAX_READ_LINES", "200"))      # строк за один read_file по умолчанию
+    MAX_WRITE_CHUNK = int(os.getenv("MAX_WRITE_CHUNK", "2000"))   # ориентир символов на один write/append
+
+    # Запуск команд (run_command)
+    SHELL_TIMEOUT = int(os.getenv("SHELL_TIMEOUT", "120"))        # секунд по умолчанию
+    MAX_CMD_OUTPUT = int(os.getenv("MAX_CMD_OUTPUT", "4000"))     # символов вывода, выше — обрезать
+    ALLOW_SHELL = os.getenv("ALLOW_SHELL", "true").lower() in ("1", "true", "yes", "on")
+    
+    # Контекст
+    MAX_CONTEXT = int(os.getenv("MAX_CONTEXT_TOKENS", "262144"))
+
+    # Сколько последних сообщений отправлять модели (остальное доступно через RAG-память)
+    KEEP_LAST_MESSAGES = max(1, int(os.getenv("KEEP_LAST_MESSAGES", "20")))
+
+    # Состояние проекта (уровень 1 контекста) — единственный артефакт PROJECT_STATE.md
+    STATE_MAX_BYTES = int(os.getenv("STATE_MAX_BYTES", "3072"))   # 1–3 КБ
+    PLAN_MAX_LINES = int(os.getenv("PLAN_MAX_LINES", "10"))       # 5–10 строк плана текущей задачи
+    CLOSE_REQUIRES_CONFIRM = os.getenv("CLOSE_REQUIRES_CONFIRM", "false").lower() in ("1", "true", "yes", "on")
+    
+    # RAG
+    RAG_TOP_K = int(os.getenv("RAG_TOP_K", "10"))
+    RAG_CHUNK_SIZE = 2000
+    RAG_CHUNK_OVERLAP = 400
+    # Пусто или ".*" - индексировать все текстовые файлы, иначе список через запятую: ".py,.js,.md"
+    RAG_FILE_EXTENSIONS = os.getenv("RAG_FILE_EXTENSIONS") or ".*"
+    RAG_MAX_FILE_SIZE = int(os.getenv("RAG_MAX_FILE_SIZE", str(1024 * 1024)))  # байт
+    
+    # Кодировки: сначала utf-8, затем эти (через запятую)
+    FALLBACK_ENCODINGS = [
+        e.strip() for e in os.getenv("FALLBACK_ENCODINGS", "cp1251").split(",") if e.strip()
+    ]
+    
+    # Папки, которые не индексируются
+    IGNORE_DIRS = {
+        d.strip() for d in os.getenv(
+            "IGNORE_DIRS",
+            ".git,node_modules,__pycache__,dist,build,bin,obj,.venv,venv,.idea,.vs,.mycoder"
+        ).split(",") if d.strip()
+    }
+    
+    # Граф
+    RECURSION_LIMIT = int(os.getenv("RECURSION_LIMIT", "30"))
+
+    # Авто-продолжение при обрыве ответа (finish_reason=length) или пустом финальном сообщении
+    AUTO_CONTINUE = os.getenv("AUTO_CONTINUE", "true").lower() in ("1", "true", "yes", "on")
+    MAX_CONTINUES = int(os.getenv("MAX_CONTINUES", "3"))   # сколько раз подряд дописывать за один ход
+    
+    # Директории
+    # BASE_DIR — папка пакета (встроенные prompts, дефолтный .env)
+    BASE_DIR = Path(__file__).resolve().parent
+    # WORK_DIR — рабочая папка = директория, из которой запущен агент.
+    # Агент читает и пишет файлы прямо здесь (без разделения src/dst).
+    WORK_DIR = Path(os.getenv("WORK_DIR") or Path.cwd()).resolve()
+    # DATA_DIR — служебная папка внутри рабочей (логи, checkpoints, chroma и т.п.),
+    # создаётся автоматически, если отсутствует.
+    DATA_DIR = Path(os.getenv("MYCODER_DIR") or WORK_DIR / ".mycoder").resolve()
+
+    CHECKPOINT_DIR = DATA_DIR / "checkpoints"
+    CHROMA_DIR = DATA_DIR / "chroma_db"
+    LOGS_DIR = DATA_DIR / "logs"
+    EMBEDDINGS_DIR = DATA_DIR / "embeddings_cache"
+    # Пользовательские промпты здесь замещают встроенные (BASE_DIR / "prompts")
+    PROMPTS_DIR = DATA_DIR / "prompts"
+    # Уровень 1: единственный артефакт состояния проекта (вне контекста)
+    PROJECT_STATE_FILE = DATA_DIR / "PROJECT_STATE.md"
+    # Уровень 2: план текущей задачи (живёт только время выполнения пункта)
+    PLAN_FILE = DATA_DIR / "active_plan.json"
+
+    # Исходники и результат — сама рабочая папка (read-only отключён).
+    SOURCE_DIR_NAME = os.getenv("SOURCE_DIR") or WORK_DIR.name
+    TARGET_DIR_NAME = os.getenv("TARGET_DIR") or WORK_DIR.name
+
+    @property
+    def SOURCE_DIR(self) -> Path:
+        return self.WORK_DIR
+
+    @property
+    def TARGET_DIR(self) -> Path:
+        return self.WORK_DIR
+
+    def load_prompt(self, name: str) -> str:
+        """Загружает промпт: сначала .mycoder/prompts/<name>, иначе встроенный."""
+        user_path = self.PROMPTS_DIR / name
+        if user_path.exists():
+            return user_path.read_text(encoding="utf-8")
+        bundled = self.BASE_DIR / "prompts" / name
+        return bundled.read_text(encoding="utf-8")
+
+    def _seed_prompts(self):
+        """Копирует встроенные промпты в .mycoder/prompts, не перезаписывая правки пользователя."""
+        self.PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
+        bundled = self.BASE_DIR / "prompts"
+        if bundled.exists():
+            for src in bundled.iterdir():
+                if src.is_file():
+                    dst = self.PROMPTS_DIR / src.name
+                    if not dst.exists():          # существующие (редактированные) не трогаем
+                        shutil.copy2(src, dst)
+
+    def __init__(self):
+        for d in [self.DATA_DIR, self.CHECKPOINT_DIR, self.CHROMA_DIR,
+                  self.LOGS_DIR, self.EMBEDDINGS_DIR]:
+            d.mkdir(parents=True, exist_ok=True)
+        self._seed_prompts()
+
+# Создаём ОДИН экземпляр
+config = Config()

@@ -73,8 +73,15 @@ class Config:
     CHARS_PER_TOKEN = float(os.getenv("CHARS_PER_TOKEN", "2.5"))
     # Сколько последних выводов инструментов не сжимать при нехватке бюджета
     KEEP_RECENT_TOOL_OUTPUTS = int(os.getenv("KEEP_RECENT_TOOL_OUTPUTS", "4"))
+    # Микро-компакт: старые раздутые выводы сворачиваются до ссылки и пары строк
+    COMPACT_TOOL_OUTPUTS = os.getenv("COMPACT_TOOL_OUTPUTS", "true").lower() in ("1", "true", "yes", "on")
+    COMPACT_KEEP_RECENT = int(os.getenv("COMPACT_KEEP_RECENT", "8"))         # сколько свежих выводов не трогать
+    COMPACT_MIN_CHARS = int(os.getenv("COMPACT_MIN_CHARS", "1200"))          # что считать раздутым выводом
+    COMPACT_EXCERPT_CHARS = int(os.getenv("COMPACT_EXCERPT_CHARS", "700"))   # потолок замены
+    COMPACT_HEAD_LINES = int(os.getenv("COMPACT_HEAD_LINES", "3"))           # строк с начала
+    COMPACT_TAIL_LINES = int(os.getenv("COMPACT_TAIL_LINES", "2"))           # строк с конца
     # Потолок одного вывода инструмента, попадающего в историю
-    MAX_TOOL_OUTPUT = int(os.getenv("MAX_TOOL_OUTPUT", "16000"))
+    MAX_TOOL_OUTPUT = int(os.getenv("MAX_TOOL_OUTPUT", "8000"))
 
     # Сколько последних сообщений отправлять модели (граница окна по количеству)
     KEEP_LAST_MESSAGES = max(1, int(os.getenv("KEEP_LAST_MESSAGES", "20")))

@@ -4,7 +4,9 @@
 Считает токены по объектам сообщений (включая tool_calls и схемы инструментов)
 и вписывает диалог в бюджет смягчёнными шагами:
   0. обрезка чрезмерно длинных выводов инструментов;
-  1. сжатие старых ToolMessage на месте (пары с AIMessage сохраняются);
+  0.5 микро-компакт: старый раздутый вывод сворачивается до ссылки на вызов
+     и пары строк сути (постановка и ходы модели не затрагиваются);
+  1. сжатие остальных старых ToolMessage на месте (пары с AIMessage сохраняются);
   2. вытеснение самых старых сообщений целиком.
 """
 import re
@@ -74,6 +76,92 @@ def _clip_tool_outputs(messages: Sequence[BaseMessage]) -> Tuple[List[BaseMessag
     return out, clipped
 
 
+# По этому префиксу узнаётся уже свёрнутый вывод: повторный проход его не тронет
+COMPACT_TAG = "[микро-компакт]"
+# Ключи аргументов, по которым вывод опознаётся: файл, команда, запрос
+_REF_KEYS = ("path", "command", "query", "item_id", "section", "pattern")
+
+
+def _call_index(messages: Sequence[BaseMessage]) -> Dict[str, tuple]:
+    """tool_call_id -> (имя инструмента, аргументы) по AIMessage этого же окна."""
+    index: Dict[str, tuple] = {}
+    for msg in messages:
+        for tc in getattr(msg, "tool_calls", None) or []:
+            tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+            if not tid:
+                continue
+            name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+            args = tc.get("args") if isinstance(tc, dict) else getattr(tc, "args", None)
+            index[tid] = (name or "", args if isinstance(args, dict) else {})
+    return index
+
+
+def _reference(name: str, args: dict, msg: Any = None) -> str:
+    """Короткая ссылка на вызов: что и с какими аргументами запрашивали."""
+    name = name or getattr(msg, "name", "") or "tool"
+    for key in _REF_KEYS:
+        value = args.get(key)
+        if value:
+            text = " ".join(str(value).split())
+            if len(text) > 80:
+                text = text[:80] + "…"
+            return f'{name}("{text}")'
+    for key, value in args.items():
+        if value not in (None, "", 0, False):
+            return f"{name}({key}={str(value)[:60]})"
+    return f"{name}()"
+
+
+def _excerpt(text: str, budget: int) -> str:
+    """Несколько начальных и несколько конечных строк: начало кода, конец лога."""
+    lines = [ln[:400] for ln in text.splitlines()]
+    if not lines or budget <= 0:
+        return ""
+    head_n = max(0, config.COMPACT_HEAD_LINES)
+    tail_n = max(0, config.COMPACT_TAIL_LINES)
+    if len(lines) <= head_n + tail_n:
+        parts = list(lines)
+    else:
+        skipped = len(lines) - head_n - tail_n
+        parts = lines[:head_n] + [f"… пропущено {skipped} строк …"] + lines[-tail_n:]
+    kept, used = [], 0
+    for line in parts:
+        if used + len(line) + 1 > budget:
+            break
+        kept.append(line)
+        used += len(line) + 1
+    return "\n".join(kept)
+
+
+def _micro_compact(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]:
+    """
+    Обрезка одного раздувшегося tool-выхода: тело заменяется ссылкой на вызов
+    и 3–5 строками сути. Меняется только content у ToolMessage — постановка
+    (HumanMessage), ходы модели (AIMessage) и пары tool_calls/результат целы.
+    Идемпотентна: уже свёрнутый вывод пропускается.
+    """
+    if not config.COMPACT_TOOL_OUTPUTS:
+        return list(messages), 0
+    keep = max(0, config.COMPACT_KEEP_RECENT)
+    floor = max(0, config.COMPACT_MIN_CHARS)
+    index = _call_index(messages)
+    positions = [i for i, m in enumerate(messages) if isinstance(m, ToolMessage)]
+    targets = positions[:-keep] if keep else positions
+    out = list(messages)
+    compacted = 0
+    for i in targets:
+        msg = out[i]
+        text = msg.content if isinstance(msg.content, str) else str(msg.content)
+        if len(text) <= floor or text.startswith(COMPACT_TAG):
+            continue
+        name, args = index.get(msg.tool_call_id, ("", {}))
+        note = f"{COMPACT_TAG} {_reference(name, args, msg)} · было {len(text)} симв."
+        body = _excerpt(text, max(0, config.COMPACT_EXCERPT_CHARS - len(note) - 1))
+        out[i] = msg.model_copy(update={"content": f"{note}\n{body}" if body else note})
+        compacted += 1
+    return out, compacted
+
+
 def _compress_old_tool_outputs(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]:
     """Заменяет тело старых выводов инструментов маркером, не трогая структуру диалога."""
     keep = max(0, config.KEEP_RECENT_TOOL_OUTPUTS)
@@ -84,7 +172,7 @@ def _compress_old_tool_outputs(messages: List[BaseMessage]) -> Tuple[List[BaseMe
     for i in targets:
         msg = out[i]
         text = msg.content if isinstance(msg.content, str) else str(msg.content)
-        if len(text) <= 120:
+        if len(text) <= 120 or text.startswith(COMPACT_TAG):
             continue
         out[i] = msg.model_copy(update={"content": f"[вывод инструмента сжат: {len(text)} симв.]"})
         compressed += 1
@@ -141,6 +229,7 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
     if max_count and total > max_count:
         tail = tail[-max_count:]
     tail, clipped = _clip_tool_outputs(tail)
+    tail, compacted = _micro_compact(tail)
 
     # Последний запрос пользователя должен остаться в контексте
     last_human = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
@@ -183,6 +272,7 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
         "kept": len(tail),
         "tokens": tokens,
         "clipped": clipped,
+        "compacted": compacted,
         "compressed": compressed,
         "dropped": dropped,
     }

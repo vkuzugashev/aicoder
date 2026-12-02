@@ -215,7 +215,8 @@ async def call_model(state: AgentState) -> dict:
     minimal = _compose_window(messages, system_msg, budget)
 
     logger.info(f"Context: {len(messages)}->{CTX_INFO['kept']} messages, "
-                f"{CTX_INFO['tokens']:,}/{budget:,} tokens (system {system_tokens:,})")
+                f"{CTX_INFO['tokens']:,}/{budget:,} tokens (system {system_tokens:,}), "
+                f"compacted {CTX_INFO.get('compacted', 0)}")
     
     # Сохраняем ВАЖНЫЕ сообщения в RAG (решения, код)
     for msg in messages[-5:]:
@@ -411,6 +412,7 @@ class ModernAgent:
                 print(f"   [CTX] {CTX_INFO['tokens']:,}/{CTX_INFO.get('budget', config.MAX_CONTEXT):,} токенов | "
                       f"окно {CTX_INFO['kept']} из {CTX_INFO['total']}"
                       + (f" | срезано {CTX_INFO['clipped']}" if CTX_INFO.get('clipped') else "")
+                      + (f" | микро-компакт {CTX_INFO['compacted']}" if CTX_INFO.get("compacted") else "")
                       + (f" | сжато {CTX_INFO['compressed']}" if CTX_INFO.get('compressed') else "")
                       + (f" | вытеснено {CTX_INFO['dropped']}" if CTX_INFO.get('dropped') else ""))
             metrics.record(bool(full), CTX_INFO.get("tokens", 0), time.time()-start, tools_used)

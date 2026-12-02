@@ -209,7 +209,7 @@ def write_file(path: str, content: str, overwrite: bool = False):
     
     print(f"📄 Запись файла: {path}")
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
+        with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
             print(f"📄 Файл записан: {path}")
         return f'✅ Файл успешно записан'
@@ -233,6 +233,18 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
 
     text, enc = read_text_auto(file_path)
     count = text.count(old_text)
+    # Model EOL (usually LF) may differ from file EOL (CRLF):
+    # try the mirrored version so a valid edit is not reported as missing.
+    if count == 0:
+        o = old_text.replace("\r\n", "\n").replace("\n", "\r\n")
+        n = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
+        if text.count(o):
+            old_text, new_text, count = o, n, text.count(o)
+        else:
+            o = old_text.replace("\r\n", "\n")
+            n = new_text.replace("\r\n", "\n")
+            if text.count(o):
+                old_text, new_text, count = o, n, text.count(o)
     if count == 0:
         return f"❌ Фрагмент не найден в '{path}'. Прочитай файл и уточни old_text (точное совпадение)."
     if count > 1 and not replace_all:
@@ -250,7 +262,7 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
     else:
         enc_out = "utf-8"
     try:
-        with open(file_path, "w", encoding=enc_out) as f:
+        with open(file_path, "w", encoding=enc_out, newline="") as f:
             f.write(new_content)
     except Exception as e:
         return f"❌ Ошибка записи '{path}': {e}"
@@ -270,7 +282,7 @@ def append_file(path: str, content: str) -> str:
     file_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         existed = file_path.exists()
-        with open(file_path, "a", encoding="utf-8") as f:
+        with open(file_path, "a", encoding="utf-8", newline="") as f:
             f.write(content)
         total = sum(1 for _ in open(file_path, "r", encoding="utf-8", errors="replace"))
         print(f"📄 Append в файл: {path}")

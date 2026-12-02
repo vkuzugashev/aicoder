@@ -6,10 +6,42 @@ import shutil
 from pathlib import Path
 from dotenv import load_dotenv
 
-# .env: сначала в рабочей директории (CWD), затем рядом с пакетом
+# .env: пакетный — только база, затем переменные окружения, затем проектный
+# <рабочая папка>/.mycoder/.env, который перекрывает и пакет, и окружение.
 _HERE = Path(__file__).resolve().parent
-load_dotenv(Path.cwd() / ".env")
-load_dotenv(_HERE / ".env")
+
+
+def _work_dir_before_env() -> Path:
+    """Рабочая папка на момент импорта config (из окружения или текущий cwd)."""
+    return Path(os.getenv("WORK_DIR") or Path.cwd()).resolve()
+
+
+def _data_dir_before_env() -> Path:
+    """Служебная папка на момент импорта: MYCODER_DIR, иначе <рабочая>/.mycoder."""
+    env_dir = os.getenv("MYCODER_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+    return _work_dir_before_env() / ".mycoder"
+
+
+def load_env_files(package_env: Path, data_dir: Path, work_dir: Path) -> list:
+    """
+    Загружает .env в порядке приоритета: пакет (база) -> окружение -> проект.
+    Проектный файл применяется с override=True, то есть перекрывает в том числе
+    переменные, заданные в системе. Возвращает применённые файлы по убыванию
+    приоритета (первый — определяющий).
+    """
+    applied = []
+    if package_env.is_file():
+        load_dotenv(package_env)
+    for candidate in dict.fromkeys([data_dir / ".env", work_dir / ".mycoder" / ".env"]):
+        if candidate.is_file():
+            load_dotenv(candidate, override=True)
+            applied.append(candidate)
+    return applied + ([package_env] if package_env.is_file() else [])
+
+
+_ENV_FILES = load_env_files(_HERE / ".env", _data_dir_before_env(), _work_dir_before_env())
 
 class Config:
     # API
@@ -81,12 +113,14 @@ class Config:
     MAX_CONTINUES = int(os.getenv("MAX_CONTINUES", "3"))   # сколько раз подряд дописывать за один ход
     
     # Директории
-    # BASE_DIR — папка пакета (встроенные prompts, дефолтный .env)
+    # BASE_DIR — папка пакета (встроенные prompts, запасной .env)
     BASE_DIR = Path(__file__).resolve().parent
+    # Файлы .env, реально применённые при импорте, по убыванию приоритета
+    ENV_FILES = list(_ENV_FILES)
     # WORK_DIR — рабочая папка = директория, из которой запущен агент.
     # Агент читает и пишет файлы прямо здесь (без разделения src/dst).
     WORK_DIR = Path(os.getenv("WORK_DIR") or Path.cwd()).resolve()
-    # DATA_DIR — служебная папка внутри рабочей (логи, checkpoints, chroma и т.п.),
+    # DATA_DIR — служебная папка внутри рабочей (логи, checkpoints, chroma, .env),
     # создаётся автоматически, если отсутствует.
     DATA_DIR = Path(os.getenv("MYCODER_DIR") or WORK_DIR / ".mycoder").resolve()
 

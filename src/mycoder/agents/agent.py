@@ -109,6 +109,18 @@ def get_system_prompt():
     return template
 
 
+def _env_summary() -> str:
+    """Откуда взялись настройки: проектный .env, пакетный или только окружение."""
+    files = list(config.ENV_FILES)
+    if not files:
+        return "применены только переменные окружения"
+    project = [p for p in files if p.parent == config.DATA_DIR]
+    if project:
+        return str(project[0])
+    return (f"{files[-1]} (проектный .env отсутствует — перенесите настройки в "
+            f"{config.DATA_DIR / '.env'})")
+
+
 def _build_system_context() -> str:
     """Фиксированный порядок блоков контекста: система → состояние (целиком) → план → (окно добавляется отдельно)."""
     blocks = [get_system_prompt()]
@@ -489,6 +501,7 @@ async def main():
     print("=" * 60)
     print(f"[DOC] Code: {stats['code_docs']} docs | [HIST] History: {stats['memory_docs']} entries")
     print(f"[MODEL] {config.MODEL_NAME}")
+    print(f"[CFG] .env: {_env_summary()}")
     print("=" * 60)
     
     agent = ModernAgent()

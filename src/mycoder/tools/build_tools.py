@@ -6,6 +6,15 @@ from ..config import config
 from .file_tools import WORK_DIR, _safe_path
 
 
+def _clip(text: str, limit: int = 0) -> str:
+    """Обрезает вывод команды или сборки до MAX_CMD_OUTPUT с пометкой об объёме."""
+    limit = limit or config.MAX_CMD_OUTPUT
+    text = (text or "").strip()
+    if len(text) > limit:
+        return text[:limit] + f"\n…[вывод обрезан, всего {len(text)} симв.]"
+    return text
+
+
 @tool
 def npm_install(path: str, options: str = ''):
     """
@@ -20,7 +29,7 @@ def npm_install(path: str, options: str = ''):
             timeout=120, cwd=full_path
         )
         output = result.stdout if result.stdout else result.stderr if result.stderr else "✅ Выполнено (нет вывода)"
-        return output
+        return _clip(output)
     except subprocess.TimeoutExpired:
         return "❌ Команда выполнялась слишком долго (>120 сек)"
     except Exception as e:
@@ -62,13 +71,13 @@ def npm_build(path: str, options: str = ''):
         
         # ✅ Проверяем код возврата
         if result.returncode == 0:
-            output = result.stdout.strip()
+            output = _clip(result.stdout)
             if output:
                 return f"✅ Сборка успешна:\n{output}"
             return "✅ Сборка успешна (нет вывода)"
         else:
             # ❌ Ошибка сборки
-            error_msg = result.stderr.strip() or result.stdout.strip() or "Неизвестная ошибка"
+            error_msg = _clip(result.stderr.strip() or result.stdout.strip() or "Неизвестная ошибка")
             return f"❌ Ошибка сборки (код {result.returncode}):\n{error_msg}"
             
     except subprocess.TimeoutExpired:
@@ -127,11 +136,7 @@ def run_command(command: str, path: str = "", timeout: int = 0) -> str:
 
     out = result.stdout or ""
     err = result.stderr or ""
-    combined = (out + ("\n" if out and err else "") + err).strip() or "(нет вывода)"
-
-    limit = config.MAX_CMD_OUTPUT
-    if len(combined) > limit:
-        combined = combined[:limit] + f"\n…[вывод обрезан, всего {len(combined)} симв.]"
+    combined = _clip(out + ("\n" if out and err else "") + err) or "(нет вывода)"
 
     status = "✅ exit 0" if result.returncode == 0 else f"⚠️ exit {result.returncode}"
     print(f"🖥️ run_command: {command}  (cwd={cwd})")

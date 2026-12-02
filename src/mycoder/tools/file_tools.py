@@ -45,6 +45,15 @@ def _match_eol(content: str, eol: str) -> str:
     return lf.replace("\n", "\r\n") if eol == "\r\n" else lf
 
 
+def _chunk_note(content: str) -> str:
+    """Подсказка дробить большой content: он целиком остаётся в истории диалога."""
+    limit = config.MAX_WRITE_CHUNK
+    if len(content) <= limit:
+        return ""
+    return (f" ⚠️ {len(content)} симв. одним вызовом (ориентир {limit}). "
+            f"Этот объём занимает контекст — большие файлы пиши частями через append_file.")
+
+
 def _is_read_only(path: Path) -> bool:
     """Read-only отключён: агент читает и пишет прямо в рабочей папке (CWD)."""
     return False
@@ -133,7 +142,10 @@ def list_dir(path: str = "") -> str:
         if not items:
             return f"📁 Директория '{path}' пуста"
         
-        result = f"Содержимое '{path}':\n" + "\n".join(items)
+        limit = config.MAX_LIST_ITEMS
+        result = f"Содержимое '{path}':\n" + "\n".join(items[:limit])
+        if len(items) > limit:
+            result += f"\n…и ещё {len(items) - limit} позиций (всего {len(items)}). Уточни путь."
         return result
         
     except PermissionError:
@@ -207,11 +219,26 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
     if s > total:
         return f"⚠️ start_line={s} за концом файла (всего {total} строк)"
 
-    numbered = "\n".join(f"{i}: {ln}" for i, ln in enumerate(lines[s - 1:e], start=s))
-    header = f"Файл '{path}': всего {total} строк, показано {s}–{e}"
-    if e < total:
-        header += f". Дальше: read_file(path, start_line={e + 1})"
-    return header + "\n" + numbered
+    # Символьный бюджет: защита от файлов с очень длинными строками (минифицированный код)
+    budget = config.MAX_READ_CHARS
+    parts = []
+    used = 0
+    shown_to = s - 1
+    for i, ln in enumerate(lines[s - 1:e], start=s):
+        row = f"{i}: {ln}"
+        if len(row) > budget:
+            row = row[:budget] + f"…[строка {i} обрезана, всего {len(ln)} симв.]"
+        if parts and used + len(row) + 1 > budget:
+            parts.append(f"…[достигнут лимит {budget} симв. Продолжение: read_file(path, start_line={i})]")
+            break
+        parts.append(row)
+        used += len(row) + 1
+        shown_to = i
+
+    header = f"Файл '{path}': всего {total} строк, показано {s}–{shown_to}"
+    if shown_to < total:
+        header += f". Дальше: read_file(path, start_line={shown_to + 1})"
+    return header + "\n" + "\n".join(parts)
 
 @tool
 def write_file(path: str, content: str, overwrite: bool = False):
@@ -233,7 +260,7 @@ def write_file(path: str, content: str, overwrite: bool = False):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(_match_eol(content, eol))
             print(f"📄 Файл записан: {path}")
-        return f'✅ Файл успешно записан'
+        return f'✅ Файл успешно записан' + _chunk_note(content)
     except Exception as e:
         return f"❌ Ошибка при записи файла: {str(e)}"
 
@@ -309,7 +336,7 @@ def append_file(path: str, content: str) -> str:
         total = sum(1 for _ in open(file_path, "r", encoding="utf-8", errors="replace"))
         print(f"📄 Append в файл: {path}")
         action = "дописано в" if existed else "создан и записан"
-        return f"✅ Файл {action}: '{path}' (теперь ~{total} строк)"
+        return f"✅ Файл {action}: '{path}' (теперь ~{total} строк)" + _chunk_note(content)
     except Exception as e:
         return f"❌ Ошибка дописи '{path}': {e}"
 

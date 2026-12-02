@@ -21,7 +21,6 @@ from langchain_core.tools import tool
 from langchain_core.messages import (
     BaseMessage, HumanMessage, AIMessage, SystemMessage, ToolMessage
 )
-from langchain_core.messages.utils import count_tokens_approximately
 
 import aiosqlite
 import httpx
@@ -32,6 +31,7 @@ from ..stores.rag_store import get_rag_store
 rag = get_rag_store()
 
 from ..utils.metrics import metrics
+from ..utils import context as ctx
 
 from ..tools.file_tools import (
     list_dir, read_file, write_file, create_dir,
@@ -177,43 +177,33 @@ def _get_importance(msg: BaseMessage) -> float:
     
     return 0.3
 
-def _select_context(messages: list, keep: int) -> list:
+# Статистика последнего собранного окна (для печати в CLI)
+CTX_INFO: dict = {}
+
+
+def _compose_window(messages: list, system_msg: SystemMessage, budget: int) -> list:
     """
-    Берёт последние `keep` сообщений, сохраняя корректную структуру диалога:
-    - не начинает с ToolMessage без предшествующего AIMessage с tool_calls
-      (иначе API вернёт ошибку 400);
-    - всегда включает последний запрос пользователя, даже если он вышел за окно.
+    Собирает запрос модели: системный блок + окно диалога, вписанное в budget токенов.
+    Структура диалога сохраняется: окно не начинается с ToolMessage без своей пары,
+    последний запрос пользователя остаётся в контексте всегда.
     """
-    if len(messages) <= keep:
-        return messages
-    
-    tail = messages[-keep:]
-    
-    # Убираем "осиротевшие" результаты инструментов в начале окна
-    while tail and isinstance(tail[0], ToolMessage):
-        tail = tail[1:]
-    
-    # Последний запрос пользователя должен остаться в контексте
-    last_human = next(
-        (m for m in reversed(messages) if isinstance(m, HumanMessage)), None
-    )
-    if last_human is not None and not any(m is last_human for m in tail):
-        tail = [last_human] + tail
-    
-    return tail
+    window, stats = ctx.fit_window(messages, budget, config.KEEP_LAST_MESSAGES, tools)
+    stats["budget"] = budget
+    CTX_INFO.clear()
+    CTX_INFO.update(stats)
+    return [system_msg] + window
 
 async def call_model(state: AgentState) -> dict:
-    """Вызов модели: системный промпт + последние KEEP_LAST_MESSAGES сообщений"""
+    """Вызов модели: системный блок + окно диалога, вписанное в бюджет контекста"""
     messages = list(state["messages"])
-    
-    # Подсчёт токенов для лога
-    total_tokens = sum(count_tokens_approximately(m.content) for m in messages if hasattr(m, 'content'))
-    
-    minimal = [SystemMessage(content=_build_system_context())]
-    minimal.extend(_select_context(messages, config.KEEP_LAST_MESSAGES))
-    
-    context_tokens = sum(count_tokens_approximately(m.content) for m in minimal if hasattr(m, 'content'))
-    logger.info(f"Context: {len(messages)}->{len(minimal)} messages, {total_tokens:,}->{context_tokens:,} tokens")
+
+    system_msg = SystemMessage(content=_build_system_context())
+    system_tokens = ctx.count_tokens([system_msg])
+    budget = ctx.budget_for(system_tokens)
+    minimal = _compose_window(messages, system_msg, budget)
+
+    logger.info(f"Context: {len(messages)}->{CTX_INFO['kept']} messages, "
+                f"{CTX_INFO['tokens']:,}/{budget:,} tokens (system {system_tokens:,})")
     
     # Сохраняем ВАЖНЫЕ сообщения в RAG (решения, код)
     for msg in messages[-5:]:
@@ -228,12 +218,27 @@ async def call_model(state: AgentState) -> dict:
         elif isinstance(msg, ToolMessage) and _is_ok(msg.content):
             rag.add_decision(str(msg.content)[:500])
     
-    # Вызов модели
-    try:
-        response = await _invoke_model(minimal)
-    except Exception as e:
-        logger.error(f"Model call failed: {type(e).__name__}: {e}", exc_info=True)
-        return {"messages": [AIMessage(content=f"ERROR: {type(e).__name__}: {str(e)[:300]}")]}
+    # Вызов модели. При переполнении окна — уточнить лимит из ошибки и пересобрать окно
+    response = None
+    last_error = None
+    for factor in (1.0, 0.6, 0.35):
+        if factor != 1.0:
+            minimal = _compose_window(messages, system_msg, int(budget * factor))
+        try:
+            response = await _invoke_model(minimal)
+            break
+        except Exception as e:
+            last_error = e
+            if not ctx.is_context_error(e):
+                break
+            limit = ctx.parse_context_limit(e)
+            if limit and limit < config.MAX_CONTEXT:
+                config.MAX_CONTEXT = limit
+                budget = ctx.budget_for(system_tokens)
+            logger.warning(f"Context overflow (factor {factor}): {type(e).__name__}: {str(e)[:200]}")
+    if response is None:
+        logger.error(f"Model call failed: {type(last_error).__name__}: {last_error}", exc_info=True)
+        return {"messages": [AIMessage(content=f"ERROR: {type(last_error).__name__}: {str(last_error)[:300]}")]}
 
     # Авто-продолжение: если ответ оборвался по лимиту токенов или пустой
     # и при этом нет вызовов инструментов — подталкиваем модель дописать, а не молча завершаем ход.
@@ -390,12 +395,18 @@ class ModernAgent:
                 print("\n[WARN] Модель не вернула текстовый результат. "
                       "Уточните запрос или разбейте задачу на части.")
             
-            metrics.record(bool(full), len(full.split()) if full else 0, time.time()-start, tools_used)
+            if CTX_INFO:
+                print(f"   [CTX] {CTX_INFO['tokens']:,}/{CTX_INFO.get('budget', config.MAX_CONTEXT):,} токенов | "
+                      f"окно {CTX_INFO['kept']} из {CTX_INFO['total']}"
+                      + (f" | срезано {CTX_INFO['clipped']}" if CTX_INFO.get('clipped') else "")
+                      + (f" | сжато {CTX_INFO['compressed']}" if CTX_INFO.get('compressed') else "")
+                      + (f" | вытеснено {CTX_INFO['dropped']}" if CTX_INFO.get('dropped') else ""))
+            metrics.record(bool(full), CTX_INFO.get("tokens", 0), time.time()-start, tools_used)
             return full
             
         except Exception as e:
-            if "maximum context length" in str(e):
-                print("\n[WARN] Context! Cleaning...")
+            if ctx.is_context_error(e):
+                print("\n[WARN] Контекст переполнен — сжимаю окно текущего треда...")
                 await self._clean()
             else:
                 print(f"\n[ERROR] {str(e)[:200]}")
@@ -432,14 +443,14 @@ class ModernAgent:
             if not (state and state.values):
                 return
             msgs = state.values.get("messages", [])
-            keep = _select_context(msgs, 6)
+            keep, _ = ctx.fit_window(msgs, ctx.budget_for(0), 6)
             keep_ids = {getattr(m, "id", None) for m in keep}
             to_remove = [RemoveMessage(id=m.id) for m in msgs
                          if getattr(m, "id", None) and m.id not in keep_ids]
             if to_remove:
                 await self.graph.aupdate_state(cfg, {"messages": to_remove})
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"Context clean failed: {type(e).__name__}: {e}")
     
     def get_stats(self):
         s = metrics.stats()

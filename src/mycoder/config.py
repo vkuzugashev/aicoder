@@ -24,6 +24,8 @@ class Config:
 
     # Лимиты инструментов работы с файлами (учёт малого лимита ответа модели)
     MAX_READ_LINES = int(os.getenv("MAX_READ_LINES", "200"))      # строк за один read_file по умолчанию
+    MAX_READ_CHARS = int(os.getenv("MAX_READ_CHARS", "12000"))    # символов за один read_file (защита от длинных строк)
+    MAX_LIST_ITEMS = int(os.getenv("MAX_LIST_ITEMS", "200"))      # позиций за один list_dir
     MAX_WRITE_CHUNK = int(os.getenv("MAX_WRITE_CHUNK", "2000"))   # ориентир символов на один write/append
 
     # Запуск команд (run_command)
@@ -31,10 +33,18 @@ class Config:
     MAX_CMD_OUTPUT = int(os.getenv("MAX_CMD_OUTPUT", "4000"))     # символов вывода, выше — обрезать
     ALLOW_SHELL = os.getenv("ALLOW_SHELL", "true").lower() in ("1", "true", "yes", "on")
     
-    # Контекст
-    MAX_CONTEXT = int(os.getenv("MAX_CONTEXT_TOKENS", "262144"))
+    # Контекст: реальное окно модели (дефолт консервативный, уточняется из ответа API)
+    MAX_CONTEXT = int(os.getenv("MAX_CONTEXT_TOKENS", "32768"))
+    # Запас на погрешность аппроксимации токенов и служебные обёртки API
+    CONTEXT_SAFETY = int(os.getenv("CONTEXT_SAFETY", "2048"))
+    # Символов на токен: ~4 для английского, ~2.5 для русского текста
+    CHARS_PER_TOKEN = float(os.getenv("CHARS_PER_TOKEN", "2.5"))
+    # Сколько последних выводов инструментов не сжимать при нехватке бюджета
+    KEEP_RECENT_TOOL_OUTPUTS = int(os.getenv("KEEP_RECENT_TOOL_OUTPUTS", "4"))
+    # Потолок одного вывода инструмента, попадающего в историю
+    MAX_TOOL_OUTPUT = int(os.getenv("MAX_TOOL_OUTPUT", "16000"))
 
-    # Сколько последних сообщений отправлять модели (остальное доступно через RAG-память)
+    # Сколько последних сообщений отправлять модели (граница окна по количеству)
     KEEP_LAST_MESSAGES = max(1, int(os.getenv("KEEP_LAST_MESSAGES", "20")))
 
     # Состояние проекта (уровень 1 контекста) — единственный артефакт PROJECT_STATE.md

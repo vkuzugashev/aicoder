@@ -34,7 +34,11 @@ def init_project_state(goals: str, structure: str, roadmap: str = "") -> str:
             status = parts[2] if len(parts) >= 3 and parts[2] in STATUSES else "отложено"
             st.add_item(parts[0], parts[1], status)
     st.save()
-    return f"✅ PROJECT_STATE.md создан: {len(st.roadmap)} пунктов, {st.size_bytes()} байт."
+    warn = ""
+    if st.size_bytes() > config.STATE_MAX_BYTES:
+        warn = (f" ⚠️ размер больше лимита {config.STATE_MAX_BYTES}Б — сократи формулировки,"
+                f" этот артефакт уходит в контекст целиком.")
+    return f"✅ PROJECT_STATE.md создан: {len(st.roadmap)} пунктов, {st.size_bytes()} байт.{warn}"
 
 
 @tool

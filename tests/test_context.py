@@ -368,3 +368,194 @@ def _run(coro):
         return loop.run_until_complete(coro)
     finally:
         loop.close()
+
+
+# ===== УДАЛЕНИЕ КОНТЕКСТА ПО ЗАПРОСУ МОДЕЛИ (drop_context) =====
+
+def _make_tool_call(name, args, call_id="call_1"):
+    return {"name": name, "args": args, "id": call_id, "type": "tool_call"}
+
+
+def _ai_with_calls(*calls):
+    return AIMessage(content="", tool_calls=list(calls))
+
+
+def _tool_msg(content, call_id="call_1", name="read_file"):
+    return ToolMessage(content=content, tool_call_id=call_id, name=name)
+
+
+def test_mark_for_drop_marks_matching_calls():
+    messages = [
+        HumanMessage(content="Прочитай файл"),
+        _ai_with_calls(_make_tool_call("read_file", {"path": "src/main.go"})),
+        _tool_msg("package main"),
+        _ai_with_calls(_make_tool_call("run_command", {"command": "npm test"}, "call_2")),
+        _tool_msg("All tests passed", "call_2", "run_command"),
+    ]
+    new_msgs, marked = ctx.mark_for_drop(messages, "src/main.go")
+    assert marked == 1
+    assert new_msgs[1].tool_calls[0]["args"].get("_drop") == ctx.DROP_TAG
+    assert "_drop" not in new_msgs[3].tool_calls[0]["args"]
+
+
+def test_mark_for_drop_case_insensitive():
+    messages = [
+        _ai_with_calls(_make_tool_call("read_file", {"path": "SRC/Main.GO"})),
+        _tool_msg("content"),
+    ]
+    _, marked = ctx.mark_for_drop(messages, "src/main.go")
+    assert marked == 1
+
+
+def test_mark_for_drop_no_match():
+    messages = [
+        _ai_with_calls(_make_tool_call("read_file", {"path": "src/main.go"})),
+        _tool_msg("content"),
+    ]
+    new_msgs, marked = ctx.mark_for_drop(messages, "other/file.py")
+    assert marked == 0
+    assert "_drop" not in new_msgs[0].tool_calls[0]["args"]
+
+
+def test_mark_for_drop_empty_ref():
+    messages = [
+        _ai_with_calls(_make_tool_call("read_file", {"path": "src/main.go"})),
+        _tool_msg("content"),
+    ]
+    _, marked = ctx.mark_for_drop(messages, "")
+    assert marked == 0
+
+
+def test_mark_for_drop_idempotent():
+    messages = [
+        _ai_with_calls(_make_tool_call("read_file", {"path": "src/main.go", "_drop": ctx.DROP_TAG})),
+        _tool_msg("content"),
+    ]
+    _, marked = ctx.mark_for_drop(messages, "src/main.go")
+    assert marked == 0
+
+
+def test_drop_marked_collapses_tool_message():
+    big_content = "x" * 5000
+    messages = [
+        _ai_with_calls(_make_tool_call("read_file", {"path": "src/main.go", "_drop": ctx.DROP_TAG})),
+        _tool_msg(big_content),
+    ]
+    new_msgs, freed = ctx.drop_marked(messages)
+    assert freed > 0
+    assert new_msgs[1].content.startswith(ctx.DROP_TAG)
+    assert len(new_msgs[1].content) < 200
+
+
+def test_drop_marked_collapses_args():
+    big_payload = "content" * 1000
+    messages = [
+        _ai_with_calls(_make_tool_call("write_file", {
+            "path": "src/main.go", "content": big_payload, "_drop": ctx.DROP_TAG,
+        })),
+        _tool_msg("File written"),
+    ]
+    new_msgs, freed = ctx.drop_marked(messages)
+    assert freed > 0
+    new_args = new_msgs[0].tool_calls[0]["args"]
+    assert "content" not in new_args
+    assert new_args.get("path") == "src/main.go"
+    assert new_args.get("_drop") == ctx.DROP_TAG
+
+
+def test_drop_marked_idempotent():
+    messages = [
+        _ai_with_calls(_make_tool_call("read_file", {"path": "src/main.go", "_drop": ctx.DROP_TAG})),
+        _tool_msg(f"{ctx.DROP_TAG} read_file(\"src/main.go\")"),
+    ]
+    new_msgs, freed = ctx.drop_marked(messages)
+    assert freed == 0
+    assert new_msgs[1].content.startswith(ctx.DROP_TAG)
+
+
+def test_drop_marked_disabled():
+    original = config.MODEL_CONTEXT_CONTROL
+    try:
+        config.MODEL_CONTEXT_CONTROL = False
+        messages = [
+            _ai_with_calls(_make_tool_call("read_file", {"path": "src/main.go", "_drop": ctx.DROP_TAG})),
+            _tool_msg("x" * 5000),
+        ]
+        new_msgs, freed = ctx.drop_marked(messages)
+        assert freed == 0
+        assert new_msgs[1].content == "x" * 5000
+    finally:
+        config.MODEL_CONTEXT_CONTROL = original
+
+
+def test_find_drop_refs():
+    messages = [
+        HumanMessage(content="Прочитай файл"),
+        _ai_with_calls(_make_tool_call("read_file", {"path": "src/main.go"})),
+        _tool_msg("content"),
+        _ai_with_calls(_make_tool_call("drop_context", {"ref": "src/main.go"}, "call_drop")),
+        _tool_msg("✅ Помечено", "call_drop", "drop_context"),
+    ]
+    refs = ctx._find_drop_refs(messages)
+    assert refs == ["src/main.go"]
+
+
+def test_find_drop_refs_no_duplicates():
+    messages = [
+        _ai_with_calls(
+            _make_tool_call("drop_context", {"ref": "src/main.go"}, "d1"),
+            _make_tool_call("drop_context", {"ref": "src/main.go"}, "d2"),
+        ),
+        _tool_msg("ok", "d1", "drop_context"),
+        _tool_msg("ok", "d2", "drop_context"),
+    ]
+    refs = ctx._find_drop_refs(messages)
+    assert refs == ["src/main.go"]
+
+
+def test_fit_window_drops_marked():
+    big_content = "x" * 10000
+    messages = [
+        HumanMessage(content="Прочитай файл"),
+        _ai_with_calls(_make_tool_call("read_file", {"path": "src/main.go"})),
+        _tool_msg(big_content),
+        _ai_with_calls(_make_tool_call("drop_context", {"ref": "src/main.go"}, "call_drop")),
+        _tool_msg("✅ Помечено", "call_drop", "drop_context"),
+        HumanMessage(content="Теперь напиши код"),
+    ]
+    window, stats = ctx.fit_window(messages, budget=50000)
+    assert stats["dropped_by_model"] > 0
+    tool_msgs = [m for m in window if isinstance(m, ToolMessage) and m.tool_call_id == "call_1"]
+    assert len(tool_msgs) == 1
+    assert tool_msgs[0].content.startswith(ctx.DROP_TAG)
+
+
+def test_fit_window_no_drop_when_disabled():
+    original = config.MODEL_CONTEXT_CONTROL
+    try:
+        config.MODEL_CONTEXT_CONTROL = False
+        big_content = "x" * 10000
+        messages = [
+            HumanMessage(content="Прочитай файл"),
+            _ai_with_calls(_make_tool_call("read_file", {"path": "src/main.go"})),
+            _tool_msg(big_content),
+            _ai_with_calls(_make_tool_call("drop_context", {"ref": "src/main.go"}, "call_drop")),
+            _tool_msg("✅ Помечено", "call_drop", "drop_context"),
+            HumanMessage(content="Теперь напиши код"),
+        ]
+        window, stats = ctx.fit_window(messages, budget=50000)
+        assert stats["dropped_by_model"] == 0
+    finally:
+        config.MODEL_CONTEXT_CONTROL = original
+
+
+def test_drop_context_tool_returns_report():
+    from mycoder.tools.context_tools import drop_context
+    result = drop_context.invoke({"ref": "src/main.go"})
+    assert "Помечено" in result or "❌" in result or "⚠️" in result
+
+
+def test_drop_context_tool_empty_ref():
+    from mycoder.tools.context_tools import drop_context
+    result = drop_context.invoke({"ref": ""})
+    assert "Пустой ref" in result

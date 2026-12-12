@@ -63,7 +63,7 @@ def _chunk_note(content: str) -> str:
 # файла (реальный инцидент), поэтому запись такого payload отклоняется.
 # Сравнение по ПРЕФИКСУ, а не по вхождению: литерал тега в середине файла (правка
 # самого context.py, тесты, README) записывать не мешает.
-_CTX_MARKERS = (ctx.TRIM_TAG, ctx.COMPACT_TAG, ctx.COMPRESS_TAG, *ctx.LEGACY_TRIM_TAGS)
+_CTX_MARKERS = (ctx.TRIM_TAG, ctx.COMPACT_TAG, ctx.COMPRESS_TAG, ctx.DROP_TAG, *ctx.LEGACY_TRIM_TAGS)
 
 
 def _looks_like_context_marker(text) -> bool:

@@ -54,6 +54,7 @@ from ..tools.state_tools import (
     init_project_state, read_project_state, get_roadmap_item,
     update_state_section, set_item_status, start_item, complete_plan_step, close_item,
 )
+from ..tools.context_tools import drop_context
 from ..utils.project_state import ProjectState, load_plan, plan_to_context_block
 
 import logging
@@ -103,6 +104,10 @@ if config.RAG_ENABLED:
     # Семантический поиск и память по диалогу — только по явномму включению:
     # их схемы уходят в каждый запрос модели, а хранилище тянет Chroma и эмбеддинги.
     tools += [search_memory, get_decisions, search_codebase]
+
+if config.MODEL_CONTEXT_CONTROL:
+    # Модель сама управляет контекстом: явно удаляет выводы, которые уже использовала.
+    tools += [drop_context]
 
 
 def get_system_prompt():

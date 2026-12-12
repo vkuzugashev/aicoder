@@ -81,6 +81,13 @@ def _clip_tool_outputs(messages: Sequence[BaseMessage]) -> Tuple[List[BaseMessag
 COMPACT_TAG = "[микро-компакт]"
 # Аварийная ступень сжатия: тело старого вывода заменяется этой меткой
 COMPRESS_TAG = "[вывод инструмента сжат"
+# Модель явно попросила удалить вывод из контекста (инструмент drop_context).
+# Пометка ставится в аргументы tool_calls; fit_window сворачивает такие вызовы
+# в короткую метку. Отдельный тег (не COMPACT_TAG): механика идемпотентна и
+# не путает «свёрнуто автоматически» с «удалено моделью».
+DROP_TAG = "[удалено моделью]"
+# Ключ в args tool_call, по которому узнаётся пометка drop_context
+_DROP_ARG_KEY = "_drop"
 # Ключи аргументов, по которым вывод опознаётся: файл, команда, запрос
 _REF_KEYS = ("path", "command", "query", "item_id", "section", "pattern")
 
@@ -165,6 +172,162 @@ def _micro_compact(messages: List[BaseMessage], budget: int = 0) -> Tuple[List[B
         out[i] = msg.model_copy(update={"content": f"{note}\n{body}" if body else note})
         compacted += 1
     return out, compacted
+
+
+# ===== УДАЛЕНИЕ КОНТЕКСТА ПО ЗАПРОСУ МОДЕЛИ (drop_context) =====
+# Двухфазная механика:
+#   фаза 1 (инструмент drop_context): mark_for_drop помечает аргументы
+#     tool_calls, чьи path/command/query совпадают с ref, ключом _drop=DROP_TAG;
+#   фаза 2 (fit_window): drop_marked сворачивает помеченные вызовы и их
+#     ToolMessage в короткую метку. Сворачивание идемпотентно.
+
+def _tc_ref_values(tc: dict) -> List[str]:
+    """Значения-ссылки в аргументах вызова: path/command/query и подобные."""
+    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+    values = []
+    for key in _REF_KEYS:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            values.append(value.strip())
+    return values
+
+
+def _find_drop_refs(messages: Sequence[BaseMessage]) -> List[str]:
+    """
+    Находит ref из вызовов drop_context в истории.
+    Возвращает список ref (в порядке появления, без дубликатов).
+    """
+    refs: List[str] = []
+    seen: set = set()
+    for msg in messages:
+        for tc in getattr(msg, "tool_calls", None) or []:
+            if not isinstance(tc, dict):
+                continue
+            if tc.get("name") != "drop_context":
+                continue
+            args = tc.get("args")
+            if not isinstance(args, dict):
+                continue
+            ref = str(args.get("ref", "")).strip()
+            if ref and ref not in seen:
+                seen.add(ref)
+                refs.append(ref)
+    return refs
+
+
+def mark_for_drop(messages: Sequence[BaseMessage], ref: str) -> Tuple[List[BaseMessage], int]:
+    """
+    Помечает tool_calls, чьи аргументы (path/command/query) содержат ref.
+    Возвращает (новые сообщения, число помеченных вызовов).
+
+    ref — подстрока: путь к файлу, команда, текст запроса. Совпадение —
+    case-insensitive, по вхождению в любое из значений _REF_KEYS.
+    Не трогает: HumanMessage, уже помеченные, вызовы без args.
+    """
+    ref_norm = str(ref or "").strip().lower()
+    if not ref_norm:
+        return list(messages), 0
+    out: List[BaseMessage] = []
+    marked = 0
+    for msg in messages:
+        if not isinstance(msg, AIMessage):
+            out.append(msg)
+            continue
+        calls = getattr(msg, "tool_calls", None) or []
+        if not calls:
+            out.append(msg)
+            continue
+        new_calls, changed = [], False
+        for tc in calls:
+            if not isinstance(tc, dict):
+                new_calls.append(tc)
+                continue
+            args = tc.get("args")
+            if not isinstance(args, dict) or args.get(_DROP_ARG_KEY):
+                new_calls.append(tc)
+                continue
+            refs = _tc_ref_values(tc)
+            if any(ref_norm in r.lower() for r in refs):
+                new_calls.append({**tc, "args": {**args, _DROP_ARG_KEY: DROP_TAG}})
+                marked += 1
+                changed = True
+            else:
+                new_calls.append(tc)
+        out.append(msg.model_copy(update={"tool_calls": new_calls}) if changed else msg)
+    return out, marked
+
+
+def drop_marked(messages: Sequence[BaseMessage]) -> Tuple[List[BaseMessage], int]:
+    """
+    Сворачивает помеченные drop_context вызовы и их ToolMessage в короткую метку.
+    Возвращает (новые сообщения, число освобождённых токенов, оценка).
+
+    Идемпотентно: уже свёрнутое (content начинается с DROP_TAG) не трогает.
+    Сворачивает:
+      - аргументы tool_calls (payload-ключи) -> DROP_TAG + ссылка;
+      - ToolMessage с tool_call_id помеченного вызова -> DROP_TAG + ссылка.
+    Не трогает: HumanMessage, последний HumanMessage, пары без результата.
+    """
+    if not config.MODEL_CONTEXT_CONTROL:
+        return list(messages), 0
+    index = _call_index(messages)
+    # tool_call_id -> (name, args) для помеченных
+    marked_ids: Dict[str, tuple] = {}
+    for msg in messages:
+        for tc in getattr(msg, "tool_calls", None) or []:
+            if not isinstance(tc, dict):
+                continue
+            args = tc.get("args")
+            if isinstance(args, dict) and args.get(_DROP_ARG_KEY):
+                tid = tc.get("id")
+                if tid:
+                    marked_ids[tid] = (tc.get("name", ""), args)
+
+    if not marked_ids:
+        return list(messages), 0
+
+    out: List[BaseMessage] = []
+    freed = 0
+    for msg in messages:
+        # Сворачиваем ToolMessage помеченных вызовов
+        if isinstance(msg, ToolMessage) and msg.tool_call_id in marked_ids:
+            text = msg.content if isinstance(msg.content, str) else str(msg.content)
+            if text.startswith(DROP_TAG):
+                out.append(msg)
+                continue
+            name, args = marked_ids[msg.tool_call_id]
+            note = f"{DROP_TAG} {_reference(name, args, msg)}"
+            freed += max(0, _approx_count([msg]) - _approx_count([
+                msg.model_copy(update={"content": note})]))
+            out.append(msg.model_copy(update={"content": note}))
+            continue
+        # Сворачиваем аргументы помеченных tool_calls в AIMessage
+        if isinstance(msg, AIMessage):
+            calls = getattr(msg, "tool_calls", None) or []
+            if calls:
+                new_calls, changed = [], False
+                for tc in calls:
+                    if not isinstance(tc, dict):
+                        new_calls.append(tc)
+                        continue
+                    args = tc.get("args")
+                    if isinstance(args, dict) and args.get(_DROP_ARG_KEY):
+                        # Убираем payload-ключи, оставляем ссылку + пометку
+                        slim = {k: v for k, v in args.items()
+                                if k in _REF_KEYS or k == _DROP_ARG_KEY}
+                        new_calls.append({**tc, "args": slim})
+                        freed += max(0, _approx_count([
+                            AIMessage(content="", tool_calls=[tc])]) -
+                            _approx_count([
+                                AIMessage(content="", tool_calls=[{**tc, "args": slim}])]))
+                        changed = True
+                    else:
+                        new_calls.append(tc)
+                if changed:
+                    out.append(msg.model_copy(update={"tool_calls": new_calls}))
+                    continue
+        out.append(msg)
+    return out, freed
 
 
 # Пометка вместо тела аргумента: по префиксу узнаём уже обрезанный вызов.
@@ -416,6 +579,17 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
         tail = tail[-max_count:]
     tail, clipped = _clip_tool_outputs(tail)
 
+    # Удаление по запросу модели (drop_context): модель вызвала инструмент,
+    # теперь fit_window находит ref в истории, помечает и сворачивает.
+    # Работает независимо от порога заполнения: модель явно попросила удалить.
+    dropped_by_model = 0
+    if config.MODEL_CONTEXT_CONTROL:
+        drop_refs = _find_drop_refs(messages)
+        if drop_refs:
+            for ref in drop_refs:
+                tail, _ = mark_for_drop(tail, ref)
+            tail, dropped_by_model = drop_marked(tail)
+
     # Последний запрос пользователя должен остаться в контексте
     last_human = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
     if last_human is not None and not any(m is last_human for m in tail):
@@ -472,6 +646,7 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
         "trimmed": trimmed,
         "compressed": compressed,
         "dropped": dropped,
+        "dropped_by_model": dropped_by_model,
         "parts": _breakdown(tail, tools),
     }
     return tail, stats

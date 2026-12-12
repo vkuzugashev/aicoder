@@ -5,6 +5,7 @@ AI АГЕНТ С RAG-ПАМЯТЬЮ
 import os
 import sys
 import asyncio
+import random
 import time
 import signal
 import threading
@@ -236,6 +237,38 @@ def _get_importance(msg: BaseMessage) -> float:
 
 # Статистика последнего собранного окна (для печати в CLI)
 CTX_INFO: dict = {}
+# Калибровка бюджета: коэффициент, на который пересчитывается бюджет диалога
+# после того, как фактический input_tokens из usage_metadata оказался заметно
+# крупнее/мельче нашей оценки. 1.0 — оценка точна, коэффициент не применяется.
+# Ограничен [0.5, 1.5], чтобы одна нетипичная итерация не сбила окно.
+BUDGET_FACTOR: float = 1.0
+
+
+def _calibrate_budget(system_tokens: int, real_input: int,
+                      system_and_window_estimate: int) -> None:
+    """
+    Уточняет BUDGET_FACTOR по фактическому размеру запроса.
+
+    real_input — фактические input_tokens из ответа API (система + окно + схемы).
+    system_and_window_estimate — наша оценка того же (система + окно + схемы).
+    Если оценка систематически завышена (CHARS_PER_TOKEN груб для языка кода),
+    следующий шаг получит больший бюджет и перестанет сжимать контекст раньше
+    времени; если занижена — наоборот.
+    """
+    global BUDGET_FACTOR
+    if not config.CALIBRATE_BUDGET:
+        return
+    if real_input <= 0 or system_and_window_estimate <= 0:
+        return
+    ratio = real_input / system_and_window_estimate
+    # Сдвигаем только при расхождении больше 15%: меньшее — в пределах шума
+    if ratio > 1.15:
+        BUDGET_FACTOR = max(0.5, min(1.5, BUDGET_FACTOR * ratio))
+    elif ratio < 0.85:
+        BUDGET_FACTOR = max(0.5, min(1.5, BUDGET_FACTOR * ratio))
+    else:
+        # Оценка точна — плавно возвращаемся к нейтральному коэффициенту
+        BUDGET_FACTOR = BUDGET_FACTOR * 0.5 + 0.5
 
 
 def _compose_window(messages: list, system_msg: SystemMessage, budget: int,
@@ -245,7 +278,7 @@ def _compose_window(messages: list, system_msg: SystemMessage, budget: int,
     Структура диалога сохраняется: окно не начинается с ToolMessage без своей пары,
     последний запрос пользователя остаётся в контексте всегда.
     """
-    window, stats = ctx.fit_window(messages, budget, config.KEEP_LAST_MESSAGES, tools)
+    window, stats = ctx.fit_window(messages, budget, config._keep_last_messages, tools)
     stats["budget"] = budget
     stats["system"] = system_tokens
     stats["limit"] = config.MAX_CONTEXT
@@ -262,7 +295,7 @@ async def call_model(state: AgentState) -> dict:
 
     system_msg = SystemMessage(content=_build_system_context())
     system_tokens = ctx.count_tokens([system_msg])
-    budget = ctx.budget_for(system_tokens)
+    budget = int(ctx.budget_for(system_tokens) * BUDGET_FACTOR)
     minimal = _compose_window(messages, system_msg, budget, system_tokens)
 
     logger.info(f"Context: {len(messages)}->{CTX_INFO['kept']} messages, "
@@ -299,7 +332,7 @@ async def call_model(state: AgentState) -> dict:
             limit = ctx.parse_context_limit(e)
             if limit and limit < config.MAX_CONTEXT:
                 config.MAX_CONTEXT = limit
-                budget = ctx.budget_for(system_tokens)
+                budget = int(ctx.budget_for(system_tokens) * BUDGET_FACTOR)
             logger.warning(f"Context overflow (factor {factor}): {type(e).__name__}: {str(e)[:200]}")
     if response is None:
         logger.error(f"Model call failed: {type(last_error).__name__}: {last_error}", exc_info=True)
@@ -310,6 +343,11 @@ async def call_model(state: AgentState) -> dict:
     if usage.get("input_tokens"):
         CTX_INFO["real"] = int(usage["input_tokens"])
         logger.info(f"Context fill: {ctx.describe_fill(CTX_INFO)}")
+        # Калибровка: если фактический запрос заметно отличается от оценки,
+        # следующий шаг пересоберёт окно с уточнённым бюджетом.
+        _calibrate_budget(system_tokens, int(usage["input_tokens"]),
+                          system_tokens + CTX_INFO.get("tokens", 0)
+                          + int((CTX_INFO.get("parts") or {}).get("schemas", 0)))
 
     # Авто-продолжение: если ответ оборвался по лимиту токенов или пустой
     # и при этом нет вызовов инструментов — подталкиваем модель дописать, а не молча завершаем ход.
@@ -329,16 +367,140 @@ async def call_model(state: AgentState) -> dict:
 
     return {"messages": [response]}
 
+# ===== ПОВТОРНЫЕ ПОПЫТКИ ВЫЗОВА МОДЕЛИ =====
+# 429 (rate limit) и 5xx — временные сбои провайдера: повторять.
+# 400/401/403/404/413 и ошибки контекста — повторение не поможет: не ретраим.
+_RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504, 520, 522, 524}
+# Формулировки rate limit у провайдеров, которые не ставят status_code в исключение
+_RATE_LIMIT_MARKERS = (
+    "rate limit", "rate_limit", "ratelimit", "too many requests",
+    "quota", "limit exceeded", "requests per second", "requests per minute",
+    "try again", "please retry",
+)
+
+
+class RetryableModelError(Exception):
+    """Временная ошибка вызова модели (429/5xx/сеть): подлежит повтору."""
+
+    def __init__(self, exc: BaseException, status: Optional[int] = None):
+        self.exc = exc
+        self.status = status
+        super().__init__(f"{type(exc).__name__}: {exc}")
+
+
+class RetryableModelError(Exception):
+    """Временная ошибка вызова модели (429/5xx/сеть): подлежит повтору."""
+
+    def __init__(self, exc: BaseException, status: Optional[int] = None):
+        self.exc = exc
+        self.status = status
+        super().__init__(f"{type(exc).__name__}: {exc}")
+
+
+def _http_status(exc: BaseException) -> Optional[int]:
+    """HTTP-статус из исключения: у openai/langchain он в разных местах."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status is None:
+        # httpx.HTTPStatusError: .response.status_code; некоторые обёртки — .status
+        status = getattr(getattr(exc, "response", None), "status", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """Временная ли ошибка: 429/5xx/сеть — да; 4xx (кроме 408) и контекст — нет."""
+    if ctx.is_context_error(exc):
+        return False
+    status = _http_status(exc)
+    if status is not None:
+        return status in _RETRYABLE_STATUS
+    # Сетевые ошибки без статуса: таймауты, обрыв соединения, DNS
+    if isinstance(exc, (httpx.TransportError, asyncio.TimeoutError, ConnectionError, TimeoutError)):
+        return True
+    # Провайдер не поставил статус: ищем формулировки rate limit в тексте
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in text for marker in _RATE_LIMIT_MARKERS)
+
+
+def _retry_after_seconds(exc: BaseException) -> Optional[float]:
+    """Заголовок Retry-After из ответа, если провайдер его прислал (секунды)."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        # Некоторые обёртки кладут заголовки прямо в исключение
+        headers = getattr(exc, "headers", None)
+    if not headers:
+        return None
+    try:
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+    except AttributeError:
+        return None
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def _retry_delay(attempt: int, exc: BaseException) -> float:
+    """
+    Задержка перед попыткой N (1-based): экспонента + jitter, но не меньше Retry-After.
+    attempt=1 (первый ретрай после первого сбоя) — базовая задержка.
+    """
+    base = config.RETRY_BASE_DELAY * (config.RETRY_MULTIPLIER ** max(0, attempt - 1))
+    delay = min(config.RETRY_MAX_DELAY, base) + random.uniform(0, 1.0)
+    retry_after = _retry_after_seconds(exc)
+    if retry_after is not None:
+        delay = max(delay, min(retry_after, config.RETRY_MAX_DELAY * 2))
+    return delay
+
+
+async def _interruptible_sleep(seconds: float) -> None:
+    """Сон, который просыпается от Ctrl+Break / «stop»: прерывание не ждёт паузу."""
+    if interrupt.break_requested or interrupt.quit_requested:
+        raise asyncio.CancelledError("прерывание во время ожидания ретрая")
+    try:
+        await asyncio.wait_for(asyncio.sleep(seconds), timeout=seconds)
+    except asyncio.TimeoutError:
+        pass
+
+
 async def _invoke_model(messages: list):
-    """Повторные попытки"""
-    for attempt in range(3):
+    """
+    Вызов модели с повторными попытками на временные ошибки (429, 5xx, сеть).
+
+    Задержка растёт экспоненциально (RETRY_BASE_DELAY * RETRY_MULTIPLIER^n)
+    с потолком RETRY_MAX_DELAY и случайным jitter; если провайдер прислал
+    Retry-After — ждём не меньше него. На каждом ретрае печатается строка
+    [RETRY], чтобы ожидание не выглядело зависанием. Ctrl+Break/«stop»
+    прерывает ожидание сразу.
+    """
+    if config.MAX_RETRIES <= 0:
+        return await model.ainvoke(messages)
+
+    last_exc: Optional[BaseException] = None
+    attempt_no = 0
+    while True:
+        attempt_no += 1
         try:
             return await model.ainvoke(messages)
-        except (httpx.RemoteProtocolError, ConnectionError, asyncio.TimeoutError) as e:
-            if attempt < 2:
-                await asyncio.sleep(2 ** attempt)
-            else:
+        except Exception as e:
+            if not _is_retryable(e) or attempt_no > config.MAX_RETRIES:
                 raise
+            last_exc = e
+            status = _http_status(e)
+            delay = _retry_delay(attempt_no, e)
+            label = f"HTTP {status}" if status else type(e).__name__
+            print(f"[RETRY] {label}: попытка {attempt_no}/{config.MAX_RETRIES}, "
+                  f"жду {delay:.0f}с", flush=True)
+            logger.warning(f"Model call retry {attempt_no}/{config.MAX_RETRIES} "
+                           f"after {label}: {str(e)[:200]}")
+            await _interruptible_sleep(delay)
 
 def should_continue(state: AgentState) -> str:
     last = state["messages"][-1] if state["messages"] else None

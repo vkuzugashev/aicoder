@@ -62,8 +62,8 @@ def _has_tool_calls(msg: Any) -> bool:
 
 
 def _clip_tool_outputs(messages: Sequence[BaseMessage]) -> Tuple[List[BaseMessage], int]:
-    """Страховка: ни один вывод инструмента не бывает длиннее MAX_TOOL_OUTPUT."""
-    limit = config.MAX_TOOL_OUTPUT
+    """Страховка: ни один вывод инструмента не бывает длиннее расчётного потолка."""
+    limit = config._tool_output_limit
     out: List[BaseMessage] = []
     clipped = 0
     for msg in messages:
@@ -136,17 +136,19 @@ def _excerpt(text: str, budget: int) -> str:
     return "\n".join(kept)
 
 
-def _micro_compact(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]:
+def _micro_compact(messages: List[BaseMessage], budget: int = 0) -> Tuple[List[BaseMessage], int]:
     """
     Обрезка одного раздувшегося tool-выхода: тело заменяется ссылкой на вызов
     и 3–5 строками сути. Меняется только content у ToolMessage — постановка
     (HumanMessage), ходы модели (AIMessage) и пары tool_calls/результат целы.
     Идемпотентна: уже свёрнутый вывод пропускается.
+    Пороги (что считать раздутым, сколько свежих не трогать, потолок замены)
+    расчётные от размера окна — см. свойства config._compact_*.
     """
     if not config.COMPACT_TOOL_OUTPUTS:
         return list(messages), 0
-    keep = max(0, config.COMPACT_KEEP_RECENT)
-    floor = max(0, config.COMPACT_MIN_CHARS)
+    keep = max(0, config._compact_keep_recent)
+    floor = max(0, config._compact_min_chars)
     index = _call_index(messages)
     positions = [i for i, m in enumerate(messages) if isinstance(m, ToolMessage)]
     targets = positions[:-keep] if keep else positions
@@ -159,7 +161,7 @@ def _micro_compact(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]
             continue
         name, args = index.get(msg.tool_call_id, ("", {}))
         note = f"{COMPACT_TAG} {_reference(name, args, msg)} · было {len(text)} симв."
-        body = _excerpt(text, max(0, config.COMPACT_EXCERPT_CHARS - len(note) - 1))
+        body = _excerpt(text, max(0, config._compact_excerpt_chars - len(note) - 1))
         out[i] = msg.model_copy(update={"content": f"{note}\n{body}" if body else note})
         compacted += 1
     return out, compacted
@@ -229,7 +231,7 @@ def _last_payload_calls(messages: Sequence[BaseMessage],
             path = str(args.get("path") or args.get("dir") or "")
             if not path:
                 continue
-            big = any(isinstance(args.get(k), str) and len(args[k]) > config.TRIM_MIN_CHARS
+            big = any(isinstance(args.get(k), str) and len(args[k]) > config._trim_min_chars
                       for k in _PAYLOAD_KEYS)
             res = results.get(tc.get("id"))
             if big and res is not None and _call_succeeded(res):
@@ -248,7 +250,7 @@ def _trim_args(args: dict, note_limit: int) -> Tuple[dict, int]:
     new, cut = {}, 0
     for key, value in args.items():
         if (key in _PAYLOAD_KEYS and isinstance(value, str)
-                and len(value) > config.TRIM_MIN_CHARS
+                and len(value) > config._trim_min_chars
                 and not _already_trimmed(value)):
             cut += 1
             note = (f"{TRIM_TAG} НЕ содержимое файла: «{key}» {len(value)} симв. уже выполнен"
@@ -260,26 +262,26 @@ def _trim_args(args: dict, note_limit: int) -> Tuple[dict, int]:
     return new, cut
 
 
-def _trim_call_args(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]:
+def _trim_call_args(messages: List[BaseMessage], budget: int = 0) -> Tuple[List[BaseMessage], int]:
     """
     Сворачивает тело аргументов (текст файла, фрагмент правки) у старых успешных
     вызовов инструментов: после записи тела в окне остаётся только путь и размер.
     id/name/type и порядок вызовов не меняются, поэтому пары tool_calls/результат
     и валидность запроса остаются целыми. Не трогаются вызовы без результата,
-    неудачные, последние TRIM_KEEP_RECENT и последняя запись в каждый файл
+    неудачные, последние (расчётные от бюджета) и последняя запись в каждый файл
     (_last_payload_calls): её тело ещё нужно, и его модель склонна повторить.
     Возвращает число изменённых сообщений.
     """
     if not config.TRIM_CALL_ARGS:
         return list(messages), 0
-    keep = max(0, config.TRIM_KEEP_RECENT)
+    keep = max(0, config._trim_keep_recent)
     results = _result_of(messages)
     live = _last_payload_calls(messages, results)
     positions = [i for i, m in enumerate(messages)
                  if isinstance(m, AIMessage) and (getattr(m, "tool_calls", None) or [])]
     stale = positions[:-keep] if keep else positions
     # Пометка должна целиком уместить предупреждение, путь и инструкцию перечитать
-    limit = max(140, config.TRIM_EXCERPT_CHARS)
+    limit = max(140, config._trim_excerpt_chars)
 
     out = list(messages)
     trimmed = 0
@@ -338,9 +340,9 @@ def _breakdown(messages: List[BaseMessage], tools: Optional[list] = None) -> Dic
     return parts
 
 
-def _compress_old_tool_outputs(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]:
+def _compress_old_tool_outputs(messages: List[BaseMessage], budget: int = 0) -> Tuple[List[BaseMessage], int]:
     """Заменяет тело старых выводов инструментов маркером, не трогая структуру диалога."""
-    keep = max(0, config.KEEP_RECENT_TOOL_OUTPUTS)
+    keep = max(0, config._keep_recent_tool_outputs)
     positions = [i for i, m in enumerate(messages) if isinstance(m, ToolMessage)]
     targets = positions[:-keep] if keep else positions
     out = list(messages)
@@ -398,15 +400,21 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
                tools: Optional[list] = None) -> Tuple[List[BaseMessage], Dict[str, int]]:
     """
     Возвращает (окно, статистику). Окно вписывается в budget токенов,
-    max_count ограничивает число сообщений сверху (KEEP_LAST_MESSAGES).
+    max_count ограничивает число сообщений сверху (расчётный дефолт —
+    10% бюджета, см. config._keep_last_messages).
+
+    Ступени делятся на два класса:
+    - «предупредительные» (микро-компакт выводов, обрезка аргументов записи)
+      включаются только когда окно заполнено больше чем на COMPACT_START_PERCENT
+      — ниже порога контент прочитанных файлов остаётся в контексте;
+    - аварийные (сжатие старых выводов, вытеснение сообщений) срабатывают
+      независимо от порога — только при реальной нехватке бюджета.
     """
     total = len(messages)
     tail = list(messages)
     if max_count and total > max_count:
         tail = tail[-max_count:]
     tail, clipped = _clip_tool_outputs(tail)
-    tail, compacted = _micro_compact(tail)
-    tail, trimmed = _trim_call_args(tail)
 
     # Последний запрос пользователя должен остаться в контексте
     last_human = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
@@ -421,10 +429,21 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
     factor = count_tokens(tail, tools) / approx if approx else 1.0
     limit = budget / factor if factor > 0 else budget
 
+    # «Предупредительные» ступени: только когда окно уже заметно заполнено.
+    # Доля считается от бюджета диалога (без системного блока и схем),
+    # чтобы порог не зависел от размера системного промпта.
+    compacted = 0
+    trimmed = 0
+    if approx > limit * max(0.0, min(1.0, config.COMPACT_START_PERCENT / 100.0)):
+        tail, compacted = _micro_compact(tail, budget)
+        tail, trimmed = _trim_call_args(tail, budget)
+        per = [_approx_count([m]) for m in tail]
+        approx = schema + sum(per)
+
     # Ступень 1: сжать старые выводы инструментов, прежде чем выбрасывать сообщения
     compressed = 0
     if approx > limit:
-        tail, compressed = _compress_old_tool_outputs(tail)
+        tail, compressed = _compress_old_tool_outputs(tail, budget)
         per = [_approx_count([m]) for m in tail]
         approx = schema + sum(per)
 
@@ -478,7 +497,7 @@ def parse_context_limit(exc: BaseException) -> Optional[int]:
 def budget_for(system_tokens: int, max_context: Optional[int] = None) -> int:
     """Сколько токенов остаётся на окно диалога при данном системном блоке."""
     limit = config.MAX_CONTEXT if max_context is None else max_context
-    return max(512, limit - system_tokens - config.MAX_TOKENS - config.CONTEXT_SAFETY)
+    return max(512, limit - system_tokens - config.MAX_TOKENS - config._ctx_safety)
 
 
 # ===== ИНДИКАТОР ЗАПОЛНЕНИЯ ОКНА =====

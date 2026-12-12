@@ -54,6 +54,14 @@ class Config:
     MAX_TOKENS = int(os.getenv("MAX_TOKENS_RESPONSE", "4096"))
     TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "120"))
 
+    # Ретраи вызова модели: 429 (rate limit), 5xx и сетевые ошибки повторяются,
+    # пока лимит провайдера не восстановится. Без ретраев один 429 на любом
+    # шаге графа убивает весь ход (call_model возвращает ERROR, граф уходит в END).
+    MAX_RETRIES = max(0, int(os.getenv("MAX_RETRIES", "6")))          # попыток после первой
+    RETRY_BASE_DELAY = max(0.1, float(os.getenv("RETRY_BASE_DELAY", "2.0")))   # стартовая задержка, сек
+    RETRY_MULTIPLIER = max(1.0, float(os.getenv("RETRY_MULTIPLIER", "2.0")))   # множитель экспоненты
+    RETRY_MAX_DELAY = max(1.0, float(os.getenv("RETRY_MAX_DELAY", "60.0")))    # потолок задержки, сек
+
     # Лимиты инструментов работы с файлами (учёт малого лимита ответа модели)
     MAX_READ_LINES = int(os.getenv("MAX_READ_LINES", "200"))      # строк за один read_file по умолчанию
     MAX_READ_CHARS = int(os.getenv("MAX_READ_CHARS", "12000"))    # символов за один read_file (защита от длинных строк)
@@ -70,33 +78,104 @@ class Config:
     
     # Контекст: реальное окно модели (дефолт консервативный, уточняется из ответа API)
     MAX_CONTEXT = int(os.getenv("MAX_CONTEXT_TOKENS", "32768"))
-    # Запас на погрешность аппроксимации токенов и служебные обёртки API
-    CONTEXT_SAFETY = int(os.getenv("CONTEXT_SAFETY", "2048"))
     # Символов на токен: ~4 для английского, ~2.5 для русского текста
     CHARS_PER_TOKEN = float(os.getenv("CHARS_PER_TOKEN", "2.5"))
-    # Сколько последних выводов инструментов не сжимать при нехватке бюджета
-    KEEP_RECENT_TOOL_OUTPUTS = int(os.getenv("KEEP_RECENT_TOOL_OUTPUTS", "4"))
-    # Микро-компакт: старые раздутые выводы сворачиваются до ссылки и пары строк
+    # Калибровка бюджета по фактическому input_tokens из usage_metadata:
+    # если реальное окно оказалось крупнее/мельче оценки, следующий шаг
+    # пересобирает окно с уточненным бюджетом. Без этого ручка CHARS_PER_TOKEN
+    # остаётся единственной точкой калибровки и грубой.
+    CALIBRATE_BUDGET = os.getenv("CALIBRATE_BUDGET", "true").lower() in ("1", "true", "yes", "on")
+    # С этого процента заполнения бюджета включаются «предупредительные» ступени
+    # (микро-компакт выводов, обрезка аргументов записи). Ниже порога окно не
+    # трогается вовсе: контент прочитанных файлов остаётся в контексте, пока
+    # в этом есть место. Аварийные ступени (сжатие, вытеснение) работают
+    # независимо от порога — только при реальной нехватке бюджета.
+    COMPACT_START_PERCENT = int(os.getenv("COMPACT_START_PERCENT", "40"))
+    # Микро-компакт: старые раздутые выводы сворачиваются до ссылки и пары строк.
+    # Пороги по умолчанию расчётные от размера окна (см. свойства ниже);
+    # переменные окружения остаются как ручной override для особых случаев.
     COMPACT_TOOL_OUTPUTS = os.getenv("COMPACT_TOOL_OUTPUTS", "true").lower() in ("1", "true", "yes", "on")
-    COMPACT_KEEP_RECENT = int(os.getenv("COMPACT_KEEP_RECENT", "8"))         # сколько свежих выводов не трогать
-    COMPACT_MIN_CHARS = int(os.getenv("COMPACT_MIN_CHARS", "1200"))          # что считать раздутым выводом
-    COMPACT_EXCERPT_CHARS = int(os.getenv("COMPACT_EXCERPT_CHARS", "700"))   # потолок замены
     COMPACT_HEAD_LINES = int(os.getenv("COMPACT_HEAD_LINES", "3"))           # строк с начала
     COMPACT_TAIL_LINES = int(os.getenv("COMPACT_TAIL_LINES", "2"))           # строк с конца
     # Аргументы записи в ходах модели: тело файла после успешной записи не нужно держать в окне
     TRIM_CALL_ARGS = os.getenv("TRIM_CALL_ARGS", "true").lower() in ("1", "true", "yes", "on")
-    TRIM_KEEP_RECENT = int(os.getenv("TRIM_KEEP_RECENT", "6"))        # сколько последних вызовов не трогать
-    TRIM_MIN_CHARS = int(os.getenv("TRIM_MIN_CHARS", "600"))          # значение аргумента, с которого режем
-    TRIM_EXCERPT_CHARS = int(os.getenv("TRIM_EXCERPT_CHARS", "140"))  # потолок пометки вместо тела (минимум 140)
     # Индикатор заполнения окна: step (на каждый шаг) | turn (итог хода) | off
     CTX_INDICATOR = os.getenv("CTX_INDICATOR", "step").strip().lower()
     CTX_BAR_WIDTH = int(os.getenv("CTX_BAR_WIDTH", "28"))
     CTX_WARN_PERCENT = int(os.getenv("CTX_WARN_PERCENT", "80"))
-    # Потолок одного вывода инструмента, попадающего в историю
-    MAX_TOOL_OUTPUT = int(os.getenv("MAX_TOOL_OUTPUT", "8000"))
 
-    # Сколько последних сообщений отправлять модели (граница окна по количеству)
-    KEEP_LAST_MESSAGES = max(1, int(os.getenv("KEEP_LAST_MESSAGES", "20")))
+    # ===== РАСЧЁТНЫЕ ПОРОГИ КОНТЕКСТА =====
+    # Единая ручка — размер окна (MAX_CONTEXT). Все пороги ниже по умолчанию
+    # выражаются в долях от него, чтобы поведение не зависело от того, работает
+    # ли агент на 8k, 32k или 262k окне. Ручные значения из окружения
+    # перекрывают расчётные (override), как и раньше.
+    #
+    # _env(name, computed): если переменная задана в окружении — её значение,
+    # иначе расчётное. Так существующие .env продолжают работать без изменений.
+    @staticmethod
+    def _env(name: str, computed: int) -> int:
+        raw = os.getenv(name)
+        if raw is None or not str(raw).strip():
+            return computed
+        try:
+            return int(str(raw).strip())
+        except ValueError:
+            return computed
+
+    @property
+    def _ctx_safety(self) -> int:
+        """Запас на погрешность: 2% окна, минимум 1024."""
+        return self._env("CONTEXT_SAFETY", max(1024, int(self.MAX_CONTEXT * 0.02)))
+
+    @property
+    def _tool_output_limit(self) -> int:
+        """Потолок одного вывода: 5% окна, минимум 4000 симв."""
+        return self._env("MAX_TOOL_OUTPUT", max(4000, int(self.MAX_CONTEXT * 0.05 * self.CHARS_PER_TOKEN)))
+
+    @property
+    def _compact_min_chars(self) -> int:
+        """Вывод длиннее 1% окна считается раздутым (минимум 1200 симв.)."""
+        return self._env("COMPACT_MIN_CHARS", max(1200, int(self.MAX_CONTEXT * 0.01 * self.CHARS_PER_TOKEN)))
+
+    @property
+    def _compact_excerpt_chars(self) -> int:
+        """Потолок замены: 0.5% окна (минимум 700 симв.)."""
+        return self._env("COMPACT_EXCERPT_CHARS", max(700, int(self.MAX_CONTEXT * 0.005 * self.CHARS_PER_TOKEN)))
+
+    @property
+    def _trim_min_chars(self) -> int:
+        """Тело аргумента длиннее 0.5% окна сворачивается (минимум 600 симв.)."""
+        return self._env("TRIM_MIN_CHARS", max(600, int(self.MAX_CONTEXT * 0.005 * self.CHARS_PER_TOKEN)))
+
+    @property
+    def _trim_excerpt_chars(self) -> int:
+        """Потолок пометки вместо тела: 0.1% окна (минимум 140 симв.)."""
+        return self._env("TRIM_EXCERPT_CHARS", max(140, int(self.MAX_CONTEXT * 0.001 * self.CHARS_PER_TOKEN)))
+
+    @property
+    def _compact_keep_recent(self) -> int:
+        """Свежих выводов, которые не трогаем: 2% бюджета, минимум 4."""
+        return self._env("COMPACT_KEEP_RECENT", max(4, int(self._budget() * 0.02)))
+
+    @property
+    def _trim_keep_recent(self) -> int:
+        """Свежих вызовов, которые не трогаем: 1% бюджета, минимум 3."""
+        return self._env("TRIM_KEEP_RECENT", max(3, int(self._budget() * 0.01)))
+
+    @property
+    def _keep_recent_tool_outputs(self) -> int:
+        """Свежих выводов для аварийного сжатия: 1% бюджета, минимум 2."""
+        return self._env("KEEP_RECENT_TOOL_OUTPUTS", max(2, int(self._budget() * 0.01)))
+
+    @property
+    def _keep_last_messages(self) -> int:
+        """Верхняя граница окна по числу сообщений: 10% бюджета, минимум 10.
+        При больших окнах по факту отключается — окном управляют токены."""
+        return self._env("KEEP_LAST_MESSAGES", max(10, int(self._budget() * 0.10)))
+
+    def _budget(self) -> int:
+        """Бюджет диалога без системного блока: от него считаются «свежие» пороги."""
+        return max(512, self.MAX_CONTEXT - self.MAX_TOKENS - self._ctx_safety)
 
     # Состояние проекта (уровень 1 контекста) — единственный артефакт PROJECT_STATE.md
     STATE_MAX_BYTES = int(os.getenv("STATE_MAX_BYTES", "3072"))   # 1–3 КБ

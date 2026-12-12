@@ -214,6 +214,15 @@ class Config:
     # Граф
     RECURSION_LIMIT = int(os.getenv("RECURSION_LIMIT", "30"))
 
+    # Защита от зацикливания: детектор повторяющихся вызовов инструментов.
+    # Если один и тот же вызов (name + ключевые args) повторяется LOOP_THRESHOLD
+    # раз в последних LOOP_WINDOW вызовах хода — модель получает подталкивание;
+    # при повторном зацикливании ход завершается gracefully (резюме + пометка в тред).
+    # RECURSION_LIMIT остаётся жёстким потолком «на всякий случай».
+    LOOP_DETECT = os.getenv("LOOP_DETECT", "true").lower() in ("1", "true", "yes", "on")
+    LOOP_THRESHOLD = int(os.getenv("LOOP_THRESHOLD", "3"))
+    LOOP_WINDOW = int(os.getenv("LOOP_WINDOW", "6"))
+
     # Авто-продолжение при обрыве ответа (finish_reason=length) или пустом финальном сообщении
     AUTO_CONTINUE = os.getenv("AUTO_CONTINUE", "true").lower() in ("1", "true", "yes", "on")
     MAX_CONTINUES = int(os.getenv("MAX_CONTINUES", "3"))   # сколько раз подряд дописывать за один ход

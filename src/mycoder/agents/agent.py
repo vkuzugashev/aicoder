@@ -19,6 +19,7 @@ from langgraph.graph import StateGraph, END, START
 from langgraph.graph.message import add_messages, RemoveMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.prebuilt import ToolNode
+from langgraph.errors import GraphRecursionError
 from langchain_core.tools import tool
 
 from langchain_core.messages import (
@@ -35,6 +36,7 @@ rag = get_rag_store()
 
 from ..utils.metrics import metrics
 from ..utils import context as ctx
+from ..utils import loops as loopdet
 from ..utils import sandbox
 from ..utils.streams import ensure_utf8_streams, say
 
@@ -210,6 +212,7 @@ executor = ThreadPoolExecutor(max_workers=2)
 class AgentState(TypedDict):
     messages: Annotated[List[BaseMessage], add_messages]
     continues: int  # сколько авто-продолжений сделано в текущем ходе
+    loop_nudged: int  # сколько подталкиваний против зацикливания сделано в текущем ходе
 
 # ===== УЗЛЫ ГРАФА =====
 
@@ -294,6 +297,25 @@ def _compose_window(messages: list, system_msg: SystemMessage, budget: int,
     CTX_INFO["seq"] = seq
     return [system_msg] + window
 
+
+def _turn_tool_calls(messages: list) -> list:
+    """
+    Все tool_calls из истории (в хронологическом порядке) для детектора зацикливания.
+    Возвращает список {"name": str, "args": dict}.
+    """
+    calls = []
+    for m in messages:
+        for tc in getattr(m, "tool_calls", None) or []:
+            if isinstance(tc, dict):
+                calls.append({"name": tc.get("name", ""), "args": tc.get("args", {})})
+    return calls
+
+
+def _loop_count(calls: list, key: str) -> int:
+    """Сколько раз ключ вызова встречается в истории (для сообщения)."""
+    return sum(1 for c in calls if loopdet.call_key(c.get("name", ""), c.get("args", {})) == key)
+
+
 async def call_model(state: AgentState) -> dict:
     """Вызов модели: системный блок + окно диалога, вписанное в бюджет контекста"""
     messages = list(state["messages"])
@@ -369,6 +391,31 @@ async def call_model(state: AgentState) -> dict:
                 "и не начинай заново. Если файл большой — дописывай его частями (append_file)."
             ))
             return {"messages": [response, nudge], "continues": cont + 1}
+
+    # Защита от зацикливания: если модель повторяет один и тот же вызов инструментов
+    # LOOP_THRESHOLD раз в последних LOOP_WINDOW вызовах — подталкивание; при повторном
+    # зацикливании — graceful stop (резюме без tool_calls, should_continue вернёт END).
+    if config.LOOP_DETECT:
+        new_calls = getattr(response, "tool_calls", None) or []
+        if new_calls:
+            history = _turn_tool_calls(messages)
+            history.extend({"name": tc.get("name", ""), "args": tc.get("args", {})} for tc in new_calls)
+            loop_key = loopdet.detect_loop(history, config.LOOP_THRESHOLD, config.LOOP_WINDOW)
+            if loop_key:
+                nudged = state.get("loop_nudged", 0) or 0
+                count = _loop_count(history, loop_key)
+                if nudged == 0:
+                    logger.warning(f"Loop detected (#{count}x): {loop_key} — подталкивание")
+                    nudge = HumanMessage(content=loopdet.loop_nudge(loop_key, count))
+                    return {"messages": [response, nudge], "loop_nudged": 1}
+                # Повторное зацикливание: graceful stop
+                logger.warning(f"Loop persists (#{count}x): {loop_key} — graceful stop")
+                stop_msg = AIMessage(content=(
+                    f"⏹ Остановился: зацикливание — вызов `{loop_key}` повторился {count} раз. "
+                    f"Не буду повторять. Сделанное в этом ходе сохранено. "
+                    f"Продолжи с другого подхода или уточни задачу."
+                ))
+                return {"messages": [response, stop_msg]}
 
     return {"messages": [response]}
 
@@ -895,6 +942,25 @@ class ModernAgent:
         except Exception as e:
             logger.warning(f"Thread repair after interrupt failed: {type(e).__name__}: {e}")
 
+    async def _note_recursion_stop(self, cfg: dict) -> None:
+        """
+        Пометка в тред после graceful stop по RECURSION_LIMIT.
+
+        Граф остановился между узлами (не посреди tools), поэтому сиротских
+        tool_calls нет — достаточно служебной реплики с инструкцией продолжить.
+        """
+        try:
+            note = HumanMessage(content=(
+                f"[СИСТЕМА] Ход остановлен: достигнут лимит шагов "
+                f"(RECURSION_LIMIT={config.RECURSION_LIMIT}). "
+                f"Сделанное сохранено. Продолжай с незавершённого места, "
+                f"не повторяя выполненные шаги. Если задача большая — разбей её "
+                f"на меньшие части или увеличь RECURSION_LIMIT."
+            ))
+            await self.graph.aupdate_state(cfg, {"messages": [note]}, as_node="agent")
+        except Exception as e:
+            logger.warning(f"Recursion stop note failed: {type(e).__name__}: {e}")
+
     async def _retire_thread(self, before_item: str) -> None:
         """Если пункт закрыт/сменён за этот ход — тред задачи удаляется вместе с историей."""
         try:
@@ -936,7 +1002,7 @@ class ModernAgent:
         
         try:
             async for chunk in self.graph.astream(
-                {"messages": [HumanMessage(content=user_input)], "continues": 0},
+                {"messages": [HumanMessage(content=user_input)], "continues": 0, "loop_nudged": 0},
                 cfg, stream_mode="values"
             ):
                 if "messages" not in chunk:
@@ -984,6 +1050,22 @@ class ModernAgent:
             metrics.record(bool(full), CTX_INFO.get("tokens", 0), time.time()-log.started,
                            log.tools_used, fill)
             return full
+
+        except GraphRecursionError:
+            # Достигнут RECURSION_LIMIT: graceful stop — резюме + пометка в тред,
+            # а не [ERROR]. Модель не получила объяснения, почему остановилась,
+            # поэтому пишем в тред инструкцию продолжить с незавершённого места.
+            log.reason = f"лимит шагов (RECURSION_LIMIT={config.RECURSION_LIMIT})"
+            log.elapsed = time.time() - log.started
+            _emit("\n" + "\n".join(log.summary(config.INTERRUPT_SUMMARY_CHARS)), blank=True)
+            await self._note_recursion_stop(cfg)
+            fill = ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT) if CTX_INFO else 0
+            _show_fill(final=True)
+            metrics.record(False, CTX_INFO.get("tokens", 0), log.elapsed,
+                           log.tools_used, fill, interrupted=True)
+            logger.warning(f"Turn stopped by recursion limit after {log.elapsed:.1f}s: "
+                           f"actions={len(log.actions)}")
+            return None
 
         except Exception as e:
             if ctx.is_context_error(e):

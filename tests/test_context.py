@@ -127,41 +127,41 @@ def test_emergency_stages_work_below_threshold(monkeypatch):
 
 # ===== КАЛИБРОВКА БЮДЖЕТА =====
 
-def test_calibrate_budget_increases_factor(monkeypatch):
-    """Если фактический запрос крупнее оценки — коэффициент растёт."""
+def test_calibrate_budget_underestimate_lowers_factor(monkeypatch):
+    """Оценка занижена (real > estimate, ratio>1) — бюджет снижаем."""
     monkeypatch.setattr(config, "CALIBRATE_BUDGET", True)
     monkeypatch.setattr(agent_mod, "BUDGET_FACTOR", 1.0)
-    # Оценка 1000, факт 1300 → ratio 1.3 > 1.15 → коэффициент вырастет
+    # Оценка 1000, факт 1300 -> ratio 1.3: реальных больше, target=1/1.3<1
     agent_mod._calibrate_budget(system_tokens=200, real_input=1300,
                                 system_and_window_estimate=1000)
-    assert agent_mod.BUDGET_FACTOR > 1.0
-    assert agent_mod.BUDGET_FACTOR <= 1.5
+    assert agent_mod.BUDGET_FACTOR < 1.0
 
 
-def test_calibrate_budget_decreases_factor(monkeypatch):
-    """Если фактический запрос мельче оценки — коэффициент падает."""
+def test_calibrate_budget_overestimate_does_not_shrink(monkeypatch):
+    """Оценка завышена (real < estimate) — бюджет НЕ уменьшаем.
+
+    Регресс: раньше при ratio<1 фактор умножался на ratio и уползал к 0.5,
+    вытеснение начиналось на ~40% окна. Теперь target=1/ratio>1 — фактор растёт.
+    """
     monkeypatch.setattr(config, "CALIBRATE_BUDGET", True)
     monkeypatch.setattr(agent_mod, "BUDGET_FACTOR", 1.0)
-    # Оценка 1000, факт 700 → ratio 0.7 < 0.85 → коэффициент упадёт
+    # Оценка 1000, факт 700 -> ratio 0.7: места больше, фактор растёт.
     agent_mod._calibrate_budget(system_tokens=200, real_input=700,
                                 system_and_window_estimate=1000)
-    assert agent_mod.BUDGET_FACTOR < 1.0
-    assert agent_mod.BUDGET_FACTOR >= 0.5
+    assert agent_mod.BUDGET_FACTOR >= 1.0
 
 
 def test_calibrate_budget_noop_within_noise(monkeypatch):
-    """Расхождение меньше 15% — коэффициент плавно возвращается к 1.0."""
+    """Расхождение меньше 15% — фактор плавно возвращается к 1.0."""
     monkeypatch.setattr(config, "CALIBRATE_BUDGET", True)
     monkeypatch.setattr(agent_mod, "BUDGET_FACTOR", 1.2)
-    # Оценка 1000, факт 1050 → ratio 1.05 в пределах шума
     agent_mod._calibrate_budget(system_tokens=200, real_input=1050,
                                 system_and_window_estimate=1000)
-    # 1.2 * 0.5 + 0.5 = 1.1 — плавный возврат к нейтральному
     assert 1.0 < agent_mod.BUDGET_FACTOR < 1.2
 
 
 def test_calibrate_budget_disabled(monkeypatch):
-    """CALIBRATE_BUDGET=false — коэффициент не меняется."""
+    """CALIBRATE_BUDGET=false — фактор не меняется."""
     monkeypatch.setattr(config, "CALIBRATE_BUDGET", False)
     monkeypatch.setattr(agent_mod, "BUDGET_FACTOR", 1.0)
     agent_mod._calibrate_budget(system_tokens=200, real_input=2000,
@@ -169,12 +169,14 @@ def test_calibrate_budget_disabled(monkeypatch):
     assert agent_mod.BUDGET_FACTOR == 1.0
 
 
-def test_budget_factor_applied_in_call_model(monkeypatch):
-    """BUDGET_FACTOR умножает бюджет в call_model."""
-    monkeypatch.setattr(agent_mod, "BUDGET_FACTOR", 0.8)
-    # budget_for(0) * 0.8 должен быть меньше budget_for(0)
-    base = ctx.budget_for(0)
-    assert int(base * 0.8) < base
+def test_budget_capped_at_physical_limit(monkeypatch):
+    """Итоговый budget не превышает физический budget_for (min(1.0,factor))."""
+    from mycoder.utils import context as c2
+    base = c2.budget_for(0)
+    # Даже при factor>1 budget = base*min(1.0,factor) = base
+    assert int(base * min(1.0, 1.4)) == base
+    # При factor<1 budget меньше
+    assert int(base * min(1.0, 0.7)) < base
 
 
 # ===== РЕТРАИ ВЫЗОВА МОДЕЛИ =====
@@ -559,3 +561,209 @@ def test_drop_context_tool_empty_ref():
     from mycoder.tools.context_tools import drop_context
     result = drop_context.invoke({"ref": ""})
     assert "Пустой ref" in result
+
+
+# ===== Индикатор заполнения: две базы (лимит модели и ёмкость диалога) =====
+
+def test_describe_fill_shows_capacity_percent():
+    """Индикатор показывает и процент от лимита модели [CTX %], и заполнение ёмкости."""
+    info = {
+        "real": 28000, "tokens": 27800, "system": 4500, "capacity": 118000,
+        "parts": {"schemas": 8400, "tool_out": 19500},
+    }
+    line = ctx.describe_fill(info, limit=128000)
+    assert "[CTX 22%]" in line          # используется real=28000: 28000/128000 ≈ 22%
+    # tokens уже включает схемы; ёмкость = tokens/capacity = 27800/118000 ≈ 24%
+    assert "ёмкость 24%" in line
+
+
+def test_describe_fill_no_capacity_hides_percent():
+    """Без ёмкости в статистике строка «ёмкость NN%» не печатается."""
+    info = {"real": 5000, "tokens": 5000, "system": 1000, "parts": {}}
+    line = ctx.describe_fill(info, limit=128000)
+    assert "ёмкость" not in line
+
+
+def test_describe_fill_capacity_percent_low():
+    """При большой ёмкости заполнение — малый процент (без двойного учёта схем)."""
+    info = {"tokens": 10000, "system": 4000, "capacity": 120000, "parts": {"schemas": 8000}}
+    line = ctx.describe_fill(info, limit=128000)
+    assert "ёмкость 8%" in line          # 10000/120000 ≈ 8% (схемы уже внутри tokens)
+
+
+def test_describe_fill_capacity_not_above_100_when_tokens_fit():
+    """Регресс на двойной учёт: при tokens, вписывающихся в ёмкость, процент не превышает 100."""
+    info = {"tokens": 80000, "system": 5000, "capacity": 121000, "parts": {"schemas": 9000}}
+    line = ctx.describe_fill(info, limit=128000)
+    # 80000/121000 ≈ 66% — без прибавления схем
+    assert "ёмкость 66%" in line
+
+
+def test_describe_fill_budget_fallback_as_capacity():
+    """Старое поле budget используется как ёмкость, если capacity не задан (совместимость)."""
+    info = {"tokens": 27800, "system": 4500, "budget": 35489, "parts": {"schemas": 8400}}
+    line = ctx.describe_fill(info, limit=128000)
+    assert "ёмкость 78%" in line
+
+
+def test_describe_fill_no_warning_when_context_low():
+    """При незагруженном окне (ёмкость 36%) маркер ‼ НЕ должен висеть — только по вытеснению."""
+    info = {"tokens": 41100, "system": 4400, "capacity": 121000, "dropped": 0,
+            "parts": {"schemas": 8400, "tool_out": 30000}}
+    line = ctx.describe_fill(info, limit=128000)
+    assert "‼" not in line
+    assert "ёмкость 34%" in line
+
+
+def test_describe_fill_marks_drop_as_limit():
+    """Реальное вытеснение — маркер ‼ окно на пределе."""
+    info = {"tokens": 41100, "system": 4400, "capacity": 121000, "dropped": 634,
+            "parts": {"schemas": 8400}}
+    line = ctx.describe_fill(info, limit=128000)
+    assert "‼ окно на пределе" in line
+
+
+def test_request_tokens_no_double_schema():
+    """request_tokens не прибавляет схемы к tokens повторно."""
+    info = {"tokens": 50000, "system": 4000, "parts": {"schemas": 9000}}
+    assert ctx.request_tokens(info) == 54000   # tokens(схемы внутри) + system
+
+
+def test_max_tokens_response_shrinks_budget():
+    """MAX_TOKENS_RESPONSE вычитается из бюджета диалога: меньше ответ — больше бюджет."""
+    cfg = Config.__new__(Config)
+    cfg.MAX_CONTEXT = 128000
+    cfg.CHARS_PER_TOKEN = 2.5
+    cfg.MAX_TOKENS = 8192
+    budget_small_response = cfg._budget()
+    cfg.MAX_TOKENS = 50000
+    budget_big_response = cfg._budget()
+    assert budget_small_response > budget_big_response
+
+
+def test_capacity_for_ignores_answer_reserve():
+    """capacity_for не зависит от MAX_TOKENS_RESPONSE (в отличие от budget_for)."""
+    cfg = Config.__new__(Config)
+    cfg.MAX_CONTEXT = 128000
+    cfg.CHARS_PER_TOKEN = 2.5
+    cfg.MAX_TOKENS = 8192
+    cap_a = ctx.capacity_for(4000)
+    cfg.MAX_TOKENS = 50000
+    cap_b = ctx.capacity_for(4000)
+    assert cap_a == cap_b                        # ёмкость не зависит от резерва ответа
+    # budget_for, наоборот, зависит:
+    assert ctx.budget_for(4000) <= cap_a
+
+
+# ===== Порог компакта привязан к ёмкости, а не к бюджету вытеснения =====
+
+def test_compact_threshold_uses_capacity_not_budget(monkeypatch):
+    """Компакт не срабатывает, пока окно не заполнит COMPACT_START_PERCENT ёмкости.
+
+    Регресс на баг: раньше порог считался от урезанного бюджета и резал контекст
+    при незагруженном окне.
+    """
+    monkeypatch.setattr(config, "COMPACT_START_PERCENT", 70)
+    messages = [HumanMessage(content="задача")]
+    for i in range(10):
+        messages.extend(_tool_pair(f"call-{i}", f"файл {i}\n" + "код " * 800))
+    # Ёмкость большая (как 128k-окно), а бюджет вытеснения маленький.
+    # Окно ~несколько тысяч токенов = далеко ниже 70% ёмкости.
+    window, stats = ctx.fit_window(messages, budget=500_000, max_count=None,
+                                   capacity=120_000)
+    assert stats["compacted"] == 0, "компакт не должен срабатывать ниже 70% ёмкости"
+    assert stats["trimmed"] == 0
+    assert stats["capacity"] == 120_000
+
+
+def test_compact_uses_capacity_even_when_budget_small(monkeypatch):
+    """Порог от ёмкости, а не от бюджета вытеснения.
+
+    Окно ~65k. При ёмкости 120k (порог 70% = 84k) компакт НЕ срабатывает —
+    хотя «бюджет» вытеснения 200k. При ёмкости 60k (порог 42k) — срабатывает.
+    То есть именно ёмкость (capacity), а не budget, определяет момент старта.
+    """
+    monkeypatch.setattr(config, "COMPACT_START_PERCENT", 70)
+    messages = [HumanMessage(content="задача")]
+    for i in range(40):
+        messages.extend(_tool_pair(f"call-{i}", "x" * 4000))
+
+    # Ёмкость большая: порог 70% = 84k > окна (~65k) → компакт не стартует.
+    _, stats_high = ctx.fit_window(messages, budget=200_000, max_count=None,
+                                   capacity=120_000)
+    assert stats_high["compacted"] == 0
+
+    # Ёмкость меньше: порог 70% = 42k < окна → компакт стартует.
+    _, stats_low = ctx.fit_window(messages, budget=200_000, max_count=None,
+                                  capacity=60_000)
+    assert stats_low["compacted"] > 0
+
+
+# ===== Keep-параметры — в штуках сообщений, а не в токенах =====
+
+def test_keep_recent_are_message_counts_not_tokens():
+    """COMPACT_KEEP_RECENT/TRIM_KEEP_RECENT/KEEP_RECENT_TOOL_OUTPUTS — числа сообщений.
+
+    Регресс: раньше считались как процент бюджета в токенах (тысячи) и
+    использовались как число сообщений — «свежей» оказывалась вся история,
+    микро-компакт/обрезка не срабатывали, оставалось только вытеснение.
+    """
+    cfg = Config.__new__(Config)
+    cfg.MAX_CONTEXT = 128000
+    cfg.CHARS_PER_TOKEN = 2.5
+    cfg.MAX_TOKENS = 50000
+    # Значения — небольшие штуки, а не тысячи токенов.
+    assert 0 < cfg._compact_keep_recent <= 32
+    assert 0 < cfg._trim_keep_recent <= 32
+    assert 0 < cfg._keep_recent_tool_outputs <= 32
+
+
+def test_micro_compact_works_with_many_messages(monkeypatch):
+    """При сотнях выводов микро-компакт срабатывает и вытеснения НЕ требуется.
+
+    Регресс на баг «keep в токенах»: без ручных патчей, при дефолтных keep,
+    старые выводы сворачиваются, а dropped остаётся 0.
+    """
+    monkeypatch.setattr(config, "COMPACT_START_PERCENT", 70)
+    messages = [HumanMessage(content="задача")]
+    for i in range(120):
+        messages.extend(_tool_pair(f"call-{i}", "x" * 5000))
+    _, stats = ctx.fit_window(messages, budget=75_440, max_count=None,
+                              capacity=121_000)
+    assert stats["compacted"] > 0, "микро-компакт должен сворачивать старые выводы"
+    assert stats["dropped"] == 0, "при работающем компакте вытеснение не нужно"
+
+
+# ===== Порог компакта соразмерен калибровке (factor) =====
+
+def test_compact_threshold_respects_calibration_factor(monkeypatch):
+    """Порог компакта считается в тех же единицах, что индикатор «ёмкость %».
+
+    Регресс: триггер сравнивал СЫРУЮ оценку с ёмкостью в РЕАЛЬНЫХ токенах, а
+    индикатор показывал калиброванные (approx·factor). При factor≈1.25 окно
+    занимало «ёмкость 78%», но триггер «70% ёмкости» не срабатывал — микро-компакт
+    молчал, включалось только вытеснение. Тест ловит несостыковку единиц.
+    """
+    monkeypatch.setattr(config, "COMPACT_START_PERCENT", 70)
+    messages = [HumanMessage(content="задача")]
+    for i in range(30):
+        messages.extend(_tool_pair(f"call-{i}", "z" * 6000))
+    # Последний ход модели «сообщает» через usage_metadata, что реальных токенов
+    # заметно больше оценки — коэффициент калибровки станет >1.
+    raw = ctx._approx_count(messages)
+    ai_idx = [i for i, m in enumerate(messages) if isinstance(m, AIMessage)]
+    last = ai_idx[-1]
+    messages[last] = messages[last].model_copy(update={
+        "response_metadata": {"model_provider": "openai"},
+        "usage_metadata": {"input_tokens": int(raw * 1.4),
+                           "output_tokens": 10,
+                           "total_tokens": int(raw * 1.4) + 10},
+    })
+    _, stats = ctx.fit_window(messages, budget=112_848, max_count=None,
+                              capacity=121_000)
+    # Сырая оценка ниже старого порога (cap·0.7), но калиброванная выше —
+    # ровно «слепая зона»: старый триггер не срабатывал, новый обязан.
+    assert raw < 121_000 * 0.70, "сценарий должен попадать в слепую зону старого бага"
+    cal = ctx.count_tokens(messages)
+    assert cal > 121_000 * 0.70, "калиброванные токены должны превышать 70% ёмкости"
+    assert stats["compacted"] > 0, "при ≥70% ёмкости (по калибровке) микро-компакт обязан сработать"

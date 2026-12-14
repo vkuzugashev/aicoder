@@ -43,6 +43,66 @@ def load_env_files(package_env: Path, data_dir: Path, work_dir: Path) -> list:
 
 _ENV_FILES = load_env_files(_HERE / ".env", _data_dir_before_env(), _work_dir_before_env())
 
+
+class McpServerConfig:
+    """Один внешний MCP-сервер: куда подключаться и с какими заголовками."""
+    __slots__ = ("name", "url", "headers", "timeout")
+
+    def __init__(self, name: str, url: str, headers: dict, timeout=None):
+        self.name = name
+        self.url = url
+        self.headers = headers
+        self.timeout = timeout  # None -> дефолт MCP_TIMEOUT
+
+
+def _parse_mcp_headers(raw: str) -> dict:
+    """'KEY=VAL;KEY2=VAL2' -> {'KEY': 'VAL', 'KEY2': 'VAL2'}. Пусто -> {}."""
+    headers = {}
+    for part in (raw or "").split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        key, _, value = part.partition("=")
+        key, value = key.strip(), value.strip()
+        if key:
+            headers[key] = value
+    return headers
+
+
+def _parse_mcp_servers() -> list:
+    """
+    Собирает список MCP-серверов из нумерованных переменных MCP_N_* (N=1..K).
+
+    Каждый сервер: MCP_N_NAME (обязательно), MCP_N_URL (обязательно),
+    MCP_N_HEADERS (опц.), MCP_N_TIMEOUT (опц.). Пустой MCP_N_NAME или пропуск
+    номера завершает сканирование. Возвращает список McpServerConfig.
+    """
+    servers = []
+    n = 1
+    while True:
+        name = (os.getenv(f"MCP_{n}_NAME") or "").strip()
+        if not name:
+            break
+        url = (os.getenv(f"MCP_{n}_URL") or "").strip()
+        if not url:
+            # Сервер без URL бесполезен: пропускаем, но не рвём весь список.
+            n += 1
+            continue
+        timeout_raw = (os.getenv(f"MCP_{n}_TIMEOUT") or "").strip()
+        try:
+            timeout = max(1, int(timeout_raw)) if timeout_raw else None
+        except ValueError:
+            timeout = None
+        servers.append(McpServerConfig(
+            name=name,
+            url=url,
+            headers=_parse_mcp_headers(os.getenv(f"MCP_{n}_HEADERS") or ""),
+            timeout=timeout,
+        ))
+        n += 1
+    return servers
+
+
 class Config:
     # API
     MODEL_NAME = os.getenv("MODEL_NAME", "")
@@ -160,18 +220,24 @@ class Config:
 
     @property
     def _compact_keep_recent(self) -> int:
-        """Свежих выводов, которые не трогаем: 2% бюджета, минимум 4."""
-        return self._env("COMPACT_KEEP_RECENT", max(4, int(self._budget() * 0.02)))
+        """Свежих выводов, которые не трогаем: КОЛИЧЕСТВО сообщений (по умолчанию 6).
+
+        Раньше считалось как 2% бюджета в токенах (тысячи) и использовалось как
+        число сообщений — из-за этого «свежими» оказывалась вся история, и
+        микро-компакт/обрезка аргументов никогда не срабатывали, оставляя только
+        вытеснение. Свежих выводов немного, поэтому задаём их штуками.
+        """
+        return max(0, self._env("COMPACT_KEEP_RECENT", 6))
 
     @property
     def _trim_keep_recent(self) -> int:
-        """Свежих вызовов, которые не трогаем: 1% бюджета, минимум 3."""
-        return self._env("TRIM_KEEP_RECENT", max(3, int(self._budget() * 0.01)))
+        """Свежих вызовов, которые не трогаем: КОЛИЧЕСТВО (по умолчанию 4)."""
+        return max(0, self._env("TRIM_KEEP_RECENT", 4))
 
     @property
     def _keep_recent_tool_outputs(self) -> int:
-        """Свежих выводов для аварийного сжатия: 1% бюджета, минимум 2."""
-        return self._env("KEEP_RECENT_TOOL_OUTPUTS", max(2, int(self._budget() * 0.01)))
+        """Свежих выводов для аварийного сжатия: КОЛИЧЕСТВО (по умолчанию 3)."""
+        return max(0, self._env("KEEP_RECENT_TOOL_OUTPUTS", 3))
 
     @property
     def _keep_last_messages(self) -> int:
@@ -197,6 +263,18 @@ class Config:
     # Пусто или ".*" - индексировать все текстовые файлы, иначе список через запятую: ".py,.js,.md"
     RAG_FILE_EXTENSIONS = os.getenv("RAG_FILE_EXTENSIONS") or ".*"
     RAG_MAX_FILE_SIZE = int(os.getenv("RAG_MAX_FILE_SIZE", str(1024 * 1024)))  # байт
+
+    # Внешние MCP-серверы (Jira, Confluence, GitLab и т.п.): агент только ПОДКЛЮЧАЕТСЯ
+    # к ним по URL (streamable HTTP) и получает их инструменты. Своих серверов агент не
+    # запускает. Серверы задаются нумерованными переменными MCP_N_* (N=1..K):
+    #   MCP_N_NAME    — имя (префикс инструментов: mcp_<name>_<tool>)
+    #   MCP_N_URL     — endpoint MCP-сервера
+    #   MCP_N_HEADERS — заголовки, "KEY=VAL;KEY2=VAL2" (например Authorization=Bearer ...)
+    #   MCP_N_TIMEOUT — таймаут вызова инструмента, сек (дефолт MCP_TIMEOUT)
+    # Пустой MCP_N_NAME (или пропуск номера) завершает список. По умолчанию выключено.
+    MCP_ENABLED = os.getenv("MCP_ENABLED", "false").lower() in ("1", "true", "yes", "on")
+    MCP_TIMEOUT = max(1, int(os.getenv("MCP_TIMEOUT", "60")))
+    MCP_SERVERS = _parse_mcp_servers()
     
     # Кодировки: сначала utf-8, затем эти (через запятую)
     FALLBACK_ENCODINGS = [
@@ -222,6 +300,29 @@ class Config:
     LOOP_DETECT = os.getenv("LOOP_DETECT", "true").lower() in ("1", "true", "yes", "on")
     LOOP_THRESHOLD = int(os.getenv("LOOP_THRESHOLD", "3"))
     LOOP_WINDOW = int(os.getenv("LOOP_WINDOW", "6"))
+    # Спросить модель до остановки: при повторном зацикливании модель получает вопрос
+    # (LOOP=YES — застряла / LOOP=NO — осознанно продолжает). YES или нечитаемый
+    # ответ — graceful stop; NO — ход продолжается, но не чаще LOOP_MAX_OVERRIDES
+    # раз за ход (защита от вечного «LOOP=NO»).
+    LOOP_ASK = os.getenv("LOOP_ASK", "true").lower() in ("1", "true", "yes", "on")
+    LOOP_MAX_OVERRIDES = max(0, int(os.getenv("LOOP_MAX_OVERRIDES", "1")))
+
+    # Транскрипт для пост-анализа: каждый ход пишется в .mycoder/transcripts/<turn_id>.jsonl
+    # (сообщения, tool_calls, tool_results, токены, время). Полезно для отладки и аудита.
+    TRANSCRIPT_ENABLED = os.getenv("TRANSCRIPT_ENABLED", "false").lower() in ("1", "true", "yes", "on")
+
+    # Approval-механизм: спрашивать пользователя перед выполнением команд/изменением файлов.
+    # По умолчанию false (для обратной совместимости). При true — агент вызывает ask_user
+    # перед run_command/edit_file/write_file/append_file.
+    APPROVE_COMMANDS = os.getenv("APPROVE_COMMANDS", "false").lower() in ("1", "true", "yes", "on")
+    APPROVE_FILES = os.getenv("APPROVE_FILES", "false").lower() in ("1", "true", "yes", "on")
+
+    # Логирование: уровень (DEBUG/INFO/WARNING/ERROR) и формат (text/json).
+    # DEBUG — подробные логи (prompt, ответ модели, полный результат инструментов).
+    # INFO — ключевые события (контекст, шаги, вызовы инструментов, MCP).
+    # WARNING — только предупреждения и ошибки (по умолчанию для обратной совместимости).
+    LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+    LOG_FORMAT = os.getenv("LOG_FORMAT", "text").lower()  # text или json
 
     # Авто-продолжение при обрыве ответа (finish_reason=length) или пустом финальном сообщении
     AUTO_CONTINUE = os.getenv("AUTO_CONTINUE", "true").lower() in ("1", "true", "yes", "on")

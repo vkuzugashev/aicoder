@@ -153,6 +153,11 @@ def run_command(command: str, path: str = "", timeout: int = 0) -> str:
     say(f"🖥️ run_command: {command}  (cwd={cwd}, лимит {int(t)}s, "
         f"Ctrl+Break — прервать ход)")
 
+    # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
+    if config.APPROVE_COMMANDS:
+        return (f"⏸️ Требуется подтверждение. Команда: `{command}` (cwd={cwd}, лимит {int(t)}s). "
+                f"Подтверди (вызови run_command снова с тем же command) или откажи.")
+
     res = processes.run_shell(command, cwd=str(cwd), timeout=t, label=command.strip(),
                               env=sandbox.child_env(cwd))
 

@@ -7,6 +7,7 @@ import sys
 import asyncio
 import random
 import time
+import json
 import signal
 import threading
 from collections import deque
@@ -57,13 +58,23 @@ from ..tools.state_tools import (
     update_state_section, set_item_status, start_item, complete_plan_step, close_item,
 )
 from ..tools.context_tools import drop_context
+from ..tools.mcp_tools import load_mcp_tools
 from ..utils.project_state import ProjectState, load_plan, plan_to_context_block
 
 import logging
 config.LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+# Настройка логирования: уровень и формат из конфига.
+# Формат text: %(asctime)s - %(name)s - %(levelname)s - %(filename)s:%(lineno)d - %(message)s
+# Формат json: структурированный JSON для анализа в ИИ.
+_log_level = getattr(logging, config.LOG_LEVEL, logging.INFO)
+_log_format = ('%(asctime)s - %(name)s - %(levelname)s - %(filename)s:%(lineno)d - %(message)s'
+               if config.LOG_FORMAT == "text" else
+               '{"timestamp": "%(asctime)s", "level": "%(levelname)s", "logger": "%(name)s", '
+               '"file": "%(filename)s:%(lineno)d", "message": "%(message)s"}')
 logging.basicConfig(
-    level=logging.WARNING,
-    format='%(asctime)s - %(levelname)s - %(message)s',
+    level=_log_level,
+    format=_log_format,
     handlers=[logging.FileHandler(str(config.LOGS_DIR / f"agent_{datetime.now():%Y%m%d}.log"), encoding='utf-8')]
 )
 for lib in ["httpx", "httpcore", "langchain", "langgraph"]:
@@ -110,6 +121,12 @@ if config.RAG_ENABLED:
 if config.MODEL_CONTEXT_CONTROL:
     # Модель сама управляет контекстом: явно удаляет выводы, которые уже использовала.
     tools += [drop_context]
+
+if config.MCP_ENABLED:
+    # Внешние MCP-серверы (Jira, Confluence, GitLab и т.п.): агент подключается к ним
+    # по URL и получает их инструменты (mcp_<server>_<tool>). Ошибка подключения к
+    # одному серверу не роняет остальные — печатает предупреждение и пропускает.
+    tools += load_mcp_tools()
 
 
 def get_system_prompt():
@@ -213,12 +230,39 @@ class AgentState(TypedDict):
     messages: Annotated[List[BaseMessage], add_messages]
     continues: int  # сколько авто-продолжений сделано в текущем ходе
     loop_nudged: int  # сколько подталкиваний против зацикливания сделано в текущем ходе
+    loop_asked: int   # 0 = не спрашивали, 1 = ждём ответ на LOOP-вопрос, 2 = вопрос исчерпан
+    loop_overrides: int  # сколько раз модель отклонила остановку (LOOP=NO) в текущем ходе
+    loop_key: str     # ключ зациклившегося вызова (для стоп-сообщения после ответа)
 
 # ===== УЗЛЫ ГРАФА =====
 
 def _is_ok(content) -> bool:
     """Признак успешного результата: инструменты помечают его символом ✅"""
     return '✅' in str(content)
+
+
+def _tool_status(content) -> str:
+    """
+    Статус результата инструмента для лога и учёта хода: "OK" | "WARN" | "ERROR".
+
+    Успех не всегда помечен ✅: read_file возвращает «Файл '...': всего N строк»,
+    list_dir — «Содержимое '...':», search_codebase — «[FILE] ...». Поэтому статус
+    определяется по началу текста: ❌ = ошибка, ⚠️/⏸️ = предупреждение (не-ноль exit,
+    за концом файла, требуется подтверждение), остальное — успех.
+    """
+    text = str(content).strip()
+    head = text[:8]
+    if text.startswith("❌") or "❌" in head:
+        return "ERROR"
+    if text.startswith("⚠️") or text.startswith("⏸️") or "⚠️" in head:
+        return "WARN"
+    return "OK"
+
+
+def _result_preview(content, limit: int) -> str:
+    """Однострочное превью результата: переводы строк/отступы схлопываются, хвост обрезается."""
+    text = " ".join(str(content).split())
+    return text if len(text) <= limit else text[:limit] + f"… (+{len(text) - limit} симв.)"
 
 def _get_importance(msg: BaseMessage) -> float:
     """Важность сообщения для сохранения в RAG"""
@@ -259,9 +303,9 @@ def _calibrate_budget(system_tokens: int, real_input: int,
 
     real_input — фактические input_tokens из ответа API (система + окно + схемы).
     system_and_window_estimate — наша оценка того же (система + окно + схемы).
-    Если оценка систематически завышена (CHARS_PER_TOKEN груб для языка кода),
-    следующий шаг получит больший бюджет и перестанет сжимать контекст раньше
-    времени; если занижена — наоборот.
+    ratio = real/estimate. Бюджет — физический потолок в РЕАЛЬНЫХ токенах; нужен множитель 1/ratio.
+    При завышенной оценке (ratio<1) реальных меньше — бюджет можно поднять; при заниженной (ratio>1) — снизить, чтобы не упереться в окно.
+    Раньше множитель домножался на ratio в обе стороны — бюджет уползал к 0.5 (вытеснение на ~40% окна).
     """
     global BUDGET_FACTOR
     if not config.CALIBRATE_BUDGET:
@@ -270,26 +314,33 @@ def _calibrate_budget(system_tokens: int, real_input: int,
         return
     ratio = real_input / system_and_window_estimate
     # Сдвигаем только при расхождении больше 15%: меньшее — в пределах шума
-    if ratio > 1.15:
-        BUDGET_FACTOR = max(0.5, min(1.5, BUDGET_FACTOR * ratio))
-    elif ratio < 0.85:
-        BUDGET_FACTOR = max(0.5, min(1.5, BUDGET_FACTOR * ratio))
-    else:
-        # Оценка точна — плавно возвращаемся к нейтральному коэффициенту
+    if 0.85 <= ratio <= 1.15:
+        # оценка точна, плавный возврат к 1.0
         BUDGET_FACTOR = BUDGET_FACTOR * 0.5 + 0.5
+    else:
+        # сдвиг к 1/ratio
+        target = 1.0 / ratio
+        BUDGET_FACTOR = BUDGET_FACTOR * 0.5 + target * 0.5
+    BUDGET_FACTOR = max(0.5, min(1.5, BUDGET_FACTOR))
 
 
 def _compose_window(messages: list, system_msg: SystemMessage, budget: int,
-                    system_tokens: int = 0) -> list:
+                    system_tokens: int = 0, capacity: int = 0) -> list:
     """
     Собирает запрос модели: системный блок + окно диалога, вписанное в budget токенов.
     Структура диалога сохраняется: окно не начинается с ToolMessage без своей пары,
     последний запрос пользователя остаётся в контексте всегда.
+
+    budget — жёсткий потолок вытеснения; capacity — ёмкость диалога для порога
+    COMPACT_START_PERCENT (если 0, берётся равной budget — прежнее поведение).
     """
-    window, stats = ctx.fit_window(messages, budget, config._keep_last_messages, tools)
+    window, stats = ctx.fit_window(messages, budget, config._keep_last_messages, tools,
+                                   capacity or None)
     stats["budget"] = budget
     stats["system"] = system_tokens
     stats["limit"] = config.MAX_CONTEXT
+    if capacity:
+        stats["capacity"] = capacity
     # Номер композиции: по нему вывод отличает свежую статистику от прошлого хода
     seq = CTX_INFO.get("seq", 0) + 1
     CTX_INFO.clear()
@@ -322,8 +373,11 @@ async def call_model(state: AgentState) -> dict:
 
     system_msg = SystemMessage(content=_build_system_context())
     system_tokens = ctx.count_tokens([system_msg])
-    budget = int(ctx.budget_for(system_tokens) * BUDGET_FACTOR)
-    minimal = _compose_window(messages, system_msg, budget, system_tokens)
+    # Ёмкость диалога — база порога COMPACT_START_PERCENT (без резерва под ответ
+    # и без BUDGET_FACTOR). Бюджет — жёсткий потолок вытеснения (с ними обоими).
+    capacity = ctx.capacity_for(system_tokens)
+    budget = int(ctx.budget_for(system_tokens) * min(1.0, BUDGET_FACTOR))
+    minimal = _compose_window(messages, system_msg, budget, system_tokens, capacity)
 
     logger.info(f"Context: {len(messages)}->{CTX_INFO['kept']} messages, "
                 f"{CTX_INFO['tokens']:,}/{budget:,} tokens (system {system_tokens:,}), "
@@ -348,7 +402,8 @@ async def call_model(state: AgentState) -> dict:
     last_error = None
     for factor in (1.0, 0.6, 0.35):
         if factor != 1.0:
-            minimal = _compose_window(messages, system_msg, int(budget * factor), system_tokens)
+            minimal = _compose_window(messages, system_msg, int(budget * factor),
+                                      system_tokens, capacity)
         try:
             response = await _invoke_model(minimal)
             break
@@ -359,7 +414,8 @@ async def call_model(state: AgentState) -> dict:
             limit = ctx.parse_context_limit(e)
             if limit and limit < config.MAX_CONTEXT:
                 config.MAX_CONTEXT = limit
-                budget = int(ctx.budget_for(system_tokens) * BUDGET_FACTOR)
+                capacity = ctx.capacity_for(system_tokens)
+                budget = int(ctx.budget_for(system_tokens) * min(1.0, BUDGET_FACTOR))
             logger.warning(f"Context overflow (factor {factor}): {type(e).__name__}: {str(e)[:200]}")
     if response is None:
         logger.error(f"Model call failed: {type(last_error).__name__}: {last_error}", exc_info=True)
@@ -372,9 +428,11 @@ async def call_model(state: AgentState) -> dict:
         logger.info(f"Context fill: {ctx.describe_fill(CTX_INFO)}")
         # Калибровка: если фактический запрос заметно отличается от оценки,
         # следующий шаг пересоберёт окно с уточнённым бюджетом.
+        # Оценка = система + окно; схемы уже входят в CTX_INFO["tokens"],
+        # поэтому повторно их НЕ прибавляем (иначе ratio ложно занижается
+        # и BUDGET_FACTOR сползает вниз, вызывая постоянное вытеснение).
         _calibrate_budget(system_tokens, int(usage["input_tokens"]),
-                          system_tokens + CTX_INFO.get("tokens", 0)
-                          + int((CTX_INFO.get("parts") or {}).get("schemas", 0)))
+                          system_tokens + CTX_INFO.get("tokens", 0))
 
     # Авто-продолжение: если ответ оборвался по лимиту токенов или пустой
     # и при этом нет вызовов инструментов — подталкиваем модель дописать, а не молча завершаем ход.
@@ -392,6 +450,41 @@ async def call_model(state: AgentState) -> dict:
             ))
             return {"messages": [response, nudge], "continues": cont + 1}
 
+    # Ответ на LOOP-вопрос (внедряется ниже, при повторном зацикливании): модель
+    # отвечает в том же ходе — LOOP=YES (застряла) / LOOP=NO (осознанно продолжает).
+    # По ответу решаем, останавливать ход или дать продолжить.
+    if state.get("loop_asked", 0) == 1:
+        asked_key = state.get("loop_key", "") or ""
+        answer = str(getattr(response, "content", "") or "").strip()
+        verdict = loopdet.parse_loop_answer(answer)
+        has_tools = bool(getattr(response, "tool_calls", None))
+        overrides = state.get("loop_overrides", 0) or 0
+        if verdict == "no" or (verdict is None and has_tools):
+            # LOOP=NO — или модель молча продолжила действиями (игнорируя формат):
+            # ход продолжается. Повтор того же вызова поймает детектор ниже, а раз
+            # вопрос уже исчерпан (loop_asked=2) — сразу graceful stop.
+            logger.warning(f"Loop ask: {verdict or 'нет маркера, модель продолжает'} — "
+                           f"продолжаем ход (override #{overrides + 1})")
+            if has_tools:
+                return {"messages": [response], "loop_asked": 2,
+                        "loop_overrides": overrides + 1}
+            go_on = HumanMessage(content=(
+                "Продолжай по твоему плану, но не повторяй тот же вызов без изменений. "
+                "Если план не сработает — остановись и объясни, что не получается."
+            ))
+            return {"messages": [response, go_on], "loop_asked": 2,
+                    "loop_overrides": overrides + 1}
+        # LOOP=YES или ответ без маркера — консервативно останавливаем ход.
+        # Пояснение модели попадает в стоп-сообщение: следующий ход продолжит осмысленно.
+        note = f" Пояснение модели: {answer[:300]}" if answer else ""
+        logger.warning(f"Loop ask: {verdict or 'нет маркера'} — graceful stop")
+        stop_msg = AIMessage(content=(
+            f"⏹ Остановился: зацикливание — вызов `{asked_key}` повторялся, "
+            f"модель это подтвердила.{note} Сделанное в этом ходе сохранено. "
+            f"Продолжи с другого подхода или уточни задачу."
+        ))
+        return {"messages": [response, stop_msg], "loop_asked": 2}
+
     # Защита от зацикливания: если модель повторяет один и тот же вызов инструментов
     # LOOP_THRESHOLD раз в последних LOOP_WINDOW вызовах — подталкивание; при повторном
     # зацикливании — graceful stop (резюме без tool_calls, should_continue вернёт END).
@@ -400,15 +493,28 @@ async def call_model(state: AgentState) -> dict:
         if new_calls:
             history = _turn_tool_calls(messages)
             history.extend({"name": tc.get("name", ""), "args": tc.get("args", {})} for tc in new_calls)
+            logger.info(f"Loop check: {len(history)} calls in history, threshold={config.LOOP_THRESHOLD}, window={config.LOOP_WINDOW}")
             loop_key = loopdet.detect_loop(history, config.LOOP_THRESHOLD, config.LOOP_WINDOW)
             if loop_key:
+                logger.warning(f"Loop detected: {loop_key}")
                 nudged = state.get("loop_nudged", 0) or 0
                 count = _loop_count(history, loop_key)
                 if nudged == 0:
                     logger.warning(f"Loop detected (#{count}x): {loop_key} — подталкивание")
                     nudge = HumanMessage(content=loopdet.loop_nudge(loop_key, count))
                     return {"messages": [response, nudge], "loop_nudged": 1}
-                # Повторное зацикливание: graceful stop
+                # Повторное зацикливание: сначала спрашиваем модель (LOOP=YES/NO),
+                # ответ решает — стоп или продолжение; вопроса не больше одного за ход
+                # и не больше LOOP_MAX_OVERRIDES отклонений. Затем — graceful stop.
+                asked = state.get("loop_asked", 0) or 0
+                overrides = state.get("loop_overrides", 0) or 0
+                if (config.LOOP_ASK and asked == 0
+                        and overrides < config.LOOP_MAX_OVERRIDES):
+                    logger.warning(f"Loop persists (#{count}x): {loop_key} — спрашиваю модель")
+                    say(f"   ⚠️ Зацикливание ({count}x): `{loop_key[:80]}` — спрашиваю модель (LOOP=YES/NO)...")
+                    ask = HumanMessage(content=loopdet.loop_ask_note(loop_key, count))
+                    return {"messages": [response, ask], "loop_asked": 1, "loop_key": loop_key}
+                # Graceful stop: вопрос выключен/исчерпан или отклонения исчерпаны
                 logger.warning(f"Loop persists (#{count}x): {loop_key} — graceful stop")
                 stop_msg = AIMessage(content=(
                     f"⏹ Остановился: зацикливание — вызов `{loop_key}` повторился {count} раз. "
@@ -601,6 +707,7 @@ class TurnLog:
         self.reason = ""      # чем прерван: Ctrl+Break | stop | Ctrl+C
         self.elapsed = 0.0
         self.killed = 0       # сколько дочерних процессов пришлось убить
+        self._call_counts = {}  # call_key -> сколько раз вызывался (для маркировки повторов)
 
     def step(self) -> None:
         self.steps += 1
@@ -610,6 +717,11 @@ class TurnLog:
 
     @classmethod
     def _arg(cls, args: dict) -> str:
+        # Для read_file показываем диапазон (start_line–end_line), чтобы повторы были видны
+        if args.get("start_line") or args.get("end_line"):
+            s = args.get("start_line") or 1
+            e = args.get("end_line") or "…"
+            return f"{args.get('path', '')} ({s}–{e})"
         for key in cls.ARG_KEYS:
             value = args.get(key)
             if value:
@@ -624,6 +736,13 @@ class TurnLog:
         body = args.get("content") or args.get("new_text")
         if name in ("write_file", "append_file", "edit_file") and body:
             note = f"{len(str(body))} симв."
+        # Считаем повторы: если тот же вызов (name + args) уже был — маркируем
+        from ..utils import loops as loopdet
+        call_key = loopdet.call_key(name, args)
+        count = self._call_counts.get(call_key, 0) + 1
+        self._call_counts[call_key] = count
+        if count > 1:
+            note = f"{note} · {count}-й раз".strip(" ·")
         self.actions.append({"name": name, "arg": self._arg(args), "status": "⏳", "note": note})
         self.tools_used.append(name)
         if tc.get("id"):
@@ -634,7 +753,8 @@ class TurnLog:
         idx = self.pending.pop(getattr(msg, "tool_call_id", None), None)
         if idx is None or idx >= len(self.actions):
             return
-        self.actions[idx]["status"] = "✅" if _is_ok(msg.content) else "❌"
+        status = _tool_status(msg.content)
+        self.actions[idx]["status"] = "❌" if status == "ERROR" else "✅"
 
     @property
     def unfinished(self) -> list:
@@ -848,6 +968,7 @@ class ModernAgent:
             "recursion_limit": config.RECURSION_LIMIT
         }
 
+        logger.info(f"Turn started: thread_id={self.thread_id}, user_input={user_input[:100]!r}")
         log = TurnLog(start)
         interrupt.begin_turn()
         task = asyncio.create_task(self._stream_turn(user_input, cfg, log))
@@ -910,6 +1031,7 @@ class ModernAgent:
                        interrupted=True)
         logger.warning(f"Turn interrupted ({reason}) after {log.elapsed:.1f}s: "
                        f"actions={len(log.actions)}, killed={log.killed}")
+        self._write_transcript(log, "interrupted")
 
     async def _repair_thread(self, cfg: dict, log: TurnLog) -> None:
         """
@@ -961,6 +1083,47 @@ class ModernAgent:
         except Exception as e:
             logger.warning(f"Recursion stop note failed: {type(e).__name__}: {e}")
 
+    def _write_transcript(self, log: TurnLog, status: str) -> None:
+        """
+        Записать транскрипт хода в .mycoder/transcripts/<turn_id>.jsonl.
+
+        Формат: JSONL (по одной JSON-строке на событие):
+        - {"type": "human", "content": "..."}
+        - {"type": "ai", "content": "...", "tool_calls": [...]}
+        - {"type": "tool", "name": "...", "args": {...}, "result": "...", "duration_ms": 123}
+        - {"type": "summary", "status": "completed|interrupted|stopped", "duration_s": 123.4}
+        """
+        if not config.TRANSCRIPT_ENABLED:
+            return
+        try:
+            from datetime import datetime
+            transcript_dir = Path(config.MYCODER_DIR) / "transcripts"
+            transcript_dir.mkdir(parents=True, exist_ok=True)
+            turn_id = f"{self.thread_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            transcript_path = transcript_dir / f"{turn_id}.jsonl"
+            with open(transcript_path, "w", encoding="utf-8") as f:
+                # Записываем действия (tool_calls и результаты)
+                for action in log.actions:
+                    f.write(json.dumps({
+                        "type": "tool",
+                        "name": action["name"],
+                        "args": action["arg"],
+                        "status": action["status"],
+                        "note": action["note"],
+                    }, ensure_ascii=False) + "\n")
+                # Записываем итог
+                f.write(json.dumps({
+                    "type": "summary",
+                    "status": status,
+                    "duration_s": log.elapsed,
+                    "steps": log.steps,
+                    "tools": len(log.actions),
+                    "killed": log.killed,
+                }, ensure_ascii=False) + "\n")
+            logger.debug(f"Transcript written: {transcript_path}")
+        except Exception as e:
+            logger.warning(f"Transcript write failed: {type(e).__name__}: {e}")
+
     async def _retire_thread(self, before_item: str) -> None:
         """Если пункт закрыт/сменён за этот ход — тред задачи удаляется вместе с историей."""
         try:
@@ -1002,7 +1165,8 @@ class ModernAgent:
         
         try:
             async for chunk in self.graph.astream(
-                {"messages": [HumanMessage(content=user_input)], "continues": 0, "loop_nudged": 0},
+                {"messages": [HumanMessage(content=user_input)], "continues": 0, "loop_nudged": 0,
+                 "loop_asked": 0, "loop_overrides": 0, "loop_key": ""},
                 cfg, stream_mode="values"
             ):
                 if "messages" not in chunk:
@@ -1010,16 +1174,18 @@ class ModernAgent:
 
                 msg = chunk["messages"][-1]
 
-                if isinstance(msg, AIMessage) and str(msg.content or "").strip():
-                    log.step()
+                if isinstance(msg, AIMessage):
                     mid = getattr(msg, "id", None) or id(msg)
                     if mid not in shown_ids:
                         shown_ids.add(mid)
-                        _emit("[AI] " if not full else "", blank=True)
-                        print(str(msg.content), end="", flush=True)
-                        full += str(msg.content)
-                        log.add_text(str(msg.content))
-                        _show_fill()
+                        log.step()  # каждый новый ответ модели = 1 шаг (даже если только tool_calls)
+                        logger.info(f"Step {log.steps}: model called, finish_reason={getattr(msg, 'response_metadata', {}).get('finish_reason', 'unknown')}, tool_calls={len(getattr(msg, 'tool_calls', []) or [])}")
+                        if str(msg.content or "").strip():
+                            _emit("[AI] " if not full else "", blank=True)
+                            print(str(msg.content), end="", flush=True)
+                            full += str(msg.content)
+                            log.add_text(str(msg.content))
+                            _show_fill()
 
                 # Отдельно от текста: модель вполне может вернуть и пояснение, и вызовы
                 if hasattr(msg, 'tool_calls') and msg.tool_calls:
@@ -1029,13 +1195,24 @@ class ModernAgent:
                             continue
                         seen_calls.add(tc.get('id'))
                         log.call(tc)
+                        logger.info(f"Tool call: {name} {tc.get('args', {})}")
                         _emit(f"[TOOL] {name}...", blank=False)
                         # Индикатор не вклинивается между вызовом и его результатом
 
                 if isinstance(msg, ToolMessage):
                     log.close(msg)
-                    c = str(msg.content)[:50]
-                    print(" [OK]" if _is_ok(c) else " [V]", end="", flush=True)
+                    status = _tool_status(msg.content)
+                    name = getattr(msg, 'name', 'unknown')
+                    size = len(str(msg.content))
+                    if status == "ERROR":
+                        # Для ошибки — сам текст причины (sandbox-отказ, права, «не найден»),
+                        # иначе в логе видно только длину и непонятно, что не так.
+                        logger.info(f"Tool result: {name} -> ERROR ({size} chars): "
+                                    f"{_result_preview(msg.content, 500)}")
+                    else:
+                        logger.info(f"Tool result: {name} -> {status} ({size} chars): "
+                                    f"{_result_preview(msg.content, 120)}")
+                    print(" [OK]" if status != "ERROR" else " [V]", end="", flush=True)
                     _show_fill()
             
             if full:
@@ -1049,6 +1226,9 @@ class ModernAgent:
             _show_fill(final=True)
             metrics.record(bool(full), CTX_INFO.get("tokens", 0), time.time()-log.started,
                            log.tools_used, fill)
+            log.elapsed = time.time() - log.started
+            logger.info(f"Turn completed: steps={log.steps}, tools={len(log.actions)}, duration={log.elapsed:.1f}s, tokens={CTX_INFO.get('tokens', 0):,}")
+            self._write_transcript(log, "completed")
             return full
 
         except GraphRecursionError:
@@ -1065,6 +1245,7 @@ class ModernAgent:
                            log.tools_used, fill, interrupted=True)
             logger.warning(f"Turn stopped by recursion limit after {log.elapsed:.1f}s: "
                            f"actions={len(log.actions)}")
+            self._write_transcript(log, "stopped")
             return None
 
         except Exception as e:
@@ -1097,7 +1278,8 @@ class ModernAgent:
             if not (state and state.values):
                 return
             msgs = state.values.get("messages", [])
-            keep, _ = ctx.fit_window(msgs, ctx.budget_for(0), 6)
+            keep, _ = ctx.fit_window(msgs, ctx.budget_for(0), 6,
+                                     capacity=ctx.capacity_for(0))
             keep_ids = {getattr(m, "id", None) for m in keep}
             to_remove = [RemoveMessage(id=m.id) for m in msgs
                          if getattr(m, "id", None) and m.id not in keep_ids]

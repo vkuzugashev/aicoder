@@ -560,18 +560,24 @@ def _sanitize(window: List[BaseMessage], protected: Any = None) -> List[BaseMess
 
 def fit_window(messages: Sequence[BaseMessage], budget: int,
                max_count: Optional[int] = None,
-               tools: Optional[list] = None) -> Tuple[List[BaseMessage], Dict[str, int]]:
+               tools: Optional[list] = None,
+               capacity: Optional[int] = None) -> Tuple[List[BaseMessage], Dict[str, int]]:
     """
-    Возвращает (окно, статистику). Окно вписывается в budget токенов,
-    max_count ограничивает число сообщений сверху (расчётный дефолт —
-    10% бюджета, см. config._keep_last_messages).
+    Возвращает (окно, статистику). Окно вписывается в budget токенов (жёсткий
+    потолок вытеснения), max_count ограничивает число сообщений сверху (расчётный
+    дефолт — 10% бюджета, см. config._keep_last_messages).
+
+    capacity — ёмкость диалога для порога COMPACT_START_PERCENT
+    (MAX_CONTEXT − system − safety, см. capacity_for). По умолчанию равна budget,
+    что сохраняет прежнее поведение.
 
     Ступени делятся на два класса:
     - «предупредительные» (микро-компакт выводов, обрезка аргументов записи)
-      включаются только когда окно заполнено больше чем на COMPACT_START_PERCENT
-      — ниже порога контент прочитанных файлов остаётся в контексте;
+      включаются, когда окно заполнено больше чем на COMPACT_START_PERCENT
+      ОТ ЁМКОСТИ (capacity), а не от урезанного бюджета вытеснения — поэтому
+      компакт не запускается раньше времени при незагруженном окне;
     - аварийные (сжатие старых выводов, вытеснение сообщений) срабатывают
-      независимо от порога — только при реальной нехватке бюджета.
+      независимо от порога — только при реальной нехватке бюджета (budget).
     """
     total = len(messages)
     tail = list(messages)
@@ -604,11 +610,20 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
     limit = budget / factor if factor > 0 else budget
 
     # «Предупредительные» ступени: только когда окно уже заметно заполнено.
-    # Доля считается от бюджета диалога (без системного блока и схем),
-    # чтобы порог не зависел от размера системного промпта.
+    # Доля считается от ЁМКОСТИ диалога (capacity = MAX_CONTEXT − system − safety),
+    # а не от бюджета вытеснения (budget): порог не должен зависеть от резерва под
+    # ответ, иначе компакт включается раньше 70% заполнения окна.
+    #
+    # Ёмкость задана в РЕАЛЬНЫХ токенах, а approx — сырая оценка до калибровки.
+    # Чтобы порог срабатывал ровно там, где индикатор показывает «ёмкость 70%»,
+    # приводим ёмкость в ту же шкалу, что и approx (делим на factor, как в limit).
+    # Иначе при factor>1 микро-компакт опаздывал на (factor−1)·100% ёмкости:
+    # индикатор показывал «ёмкость 75%», а триггер «70% ёмкости» ещё не срабатывал.
+    cap = int(capacity) if capacity else budget
+    cap_scale = cap / factor if factor > 0 else cap
     compacted = 0
     trimmed = 0
-    if approx > limit * max(0.0, min(1.0, config.COMPACT_START_PERCENT / 100.0)):
+    if approx > cap_scale * max(0.0, min(1.0, config.COMPACT_START_PERCENT / 100.0)):
         tail, compacted = _micro_compact(tail, budget)
         tail, trimmed = _trim_call_args(tail, budget)
         per = [_approx_count([m]) for m in tail]
@@ -648,6 +663,7 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
         "dropped": dropped,
         "dropped_by_model": dropped_by_model,
         "parts": _breakdown(tail, tools),
+        "capacity": cap,
     }
     return tail, stats
 
@@ -670,9 +686,27 @@ def parse_context_limit(exc: BaseException) -> Optional[int]:
 
 
 def budget_for(system_tokens: int, max_context: Optional[int] = None) -> int:
-    """Сколько токенов остаётся на окно диалога при данном системном блоке."""
+    """Сколько токенов остаётся на окно диалога при данном системном блоке.
+
+    Это ЖЁСТКИЙ потолок (для вытеснения): учитывает резерв под ответ модели
+    (MAX_TOKENS_RESPONSE) и запас на погрешность. Для порога микро-компакта
+    используется capacity_for — он от резерва под ответ не зависит.
+    """
     limit = config.MAX_CONTEXT if max_context is None else max_context
     return max(512, limit - system_tokens - config.MAX_TOKENS - config._ctx_safety)
+
+
+def capacity_for(system_tokens: int, max_context: Optional[int] = None) -> int:
+    """Ёмкость диалога для порога COMPACT_START_PERCENT.
+
+    MAX_CONTEXT − системный блок − CONTEXT_SAFETY. В отличие от budget_for,
+    НЕ вычитает MAX_TOKENS_RESPONSE и не умножается на BUDGET_FACTOR: момент
+    старта компакта не должен зависеть от резерва под ответ (который бывает
+    несоразмерно большим) и от дрейфа калибровки. Так «70%» означает 70% от
+    реально доступной диалогу части окна, а не от урезанного бюджета.
+    """
+    limit = config.MAX_CONTEXT if max_context is None else max_context
+    return max(512, limit - system_tokens - config._ctx_safety)
 
 
 # ===== ИНДИКАТОР ЗАПОЛНЕНИЯ ОКНА =====
@@ -697,11 +731,16 @@ def _k(value: float) -> str:
 
 
 def request_tokens(info: Dict[str, Any]) -> int:
-    """Размер запроса: системный блок + окно + схемы инструментов (или факт из API)."""
+    """
+    Размер запроса: системный блок + окно диалога (схемы инструментов уже входят
+    в `tokens`, см. fit_window._breakdown→total) или факт из API.
+
+    Схемы НЕ прибавляются повторно: `tokens` учитывает их внутри (schema + сумма
+    сообщений), поэтому `tokens == parts["total"]`, куда `schemas` уже включены.
+    """
     if info.get("real"):
         return int(info["real"])
-    parts = info.get("parts") or {}
-    return int(info.get("tokens", 0)) + int(info.get("system", 0)) + int(parts.get("schemas", 0))
+    return int(info.get("tokens", 0)) + int(info.get("system", 0))
 
 
 def describe_fill(info: Dict[str, Any], limit: int = 0) -> str:
@@ -715,6 +754,18 @@ def describe_fill(info: Dict[str, Any], limit: int = 0) -> str:
     pct = fill_percent(used, limit)
     parts = info.get("parts") or {}
     seg = [f"[CTX {pct}%] {format_bar(pct)}", ("~" if not info.get("real") else "") + f"{_k(used)}/{_k(limit)}"]
+    # Ёмкость диалога — база порога COMPACT_START_PERCENT: [CTX %] считается от
+    # лимита модели (как близко к ошибке API), а ёмкость NN% — от доступной
+    # диалогу части окна (MAX_CONTEXT − system − safety), к которой привязан порог
+    # микро-компакта. Обе цифры нужны: первая — риск ошибки API, вторая — когда
+    # начнётся/уже идёт сжатие.
+    capacity = int(info.get("capacity") or info.get("budget") or 0)
+    cap_pct = 0
+    if capacity > 0:
+        # `tokens` уже включает схемы инструментов (см. request_tokens) —
+        # повторно их не прибавляем, иначе процент мог показывать >100%.
+        cap_pct = fill_percent(int(info.get("tokens", 0)), capacity)
+        seg.append(f"ёмкость {cap_pct}%")
     for key, label in (("system", "система"), ("schemas", "схемы"),
                        ("call_args", "аргументы"), ("tool_out", "выводы"),
                        ("ai_text", "модель"), ("human", "постановка")):
@@ -729,9 +780,13 @@ def describe_fill(info: Dict[str, Any], limit: int = 0) -> str:
         if info.get(key):
             seg.append(f"{label} {info[key]}")
     line = " · ".join(seg)
-    if pct >= 100 or info.get("dropped"):
+    # ‼ — только реальный предел: вытеснение сообщений или запрос упёрся в окно
+    # модели. Раньше сюда попадал «бюджет >100%», из-за чего маркер висел всегда.
+    if info.get("dropped") or pct >= 100:
         return line + "  ‼ окно на пределе"
-    if pct >= config.CTX_WARN_PERCENT:
+    # ⚠ — предупреждение о приближении к лимиту модели либо к порогу ёмкости,
+    # с которого начнётся микро-компакт.
+    if pct >= config.CTX_WARN_PERCENT or cap_pct >= config.COMPACT_START_PERCENT:
         return line + "  ⚠ близко к пределу"
     return line
 

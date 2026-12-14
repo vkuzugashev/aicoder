@@ -12,6 +12,9 @@ from ..utils.sandbox import SandboxError
 # Единая рабочая директория (из config) = папка, откуда запущен агент
 WORK_DIR = config.WORK_DIR
 
+# Кэш для file_exists: если файл не найден N раз подряд — предупреждаем модель
+_file_exists_cache: dict = {}  # {path: count}
+
 
 def read_text_auto(path) -> Tuple[str, str]:
     """
@@ -233,6 +236,13 @@ def write_file(path: str, content: str, overwrite: bool = False):
     if file_path.exists() and not overwrite:
         return f"❌ Файл уже существует: '{path}'. Используй overwrite=True для перезаписи"
     
+    # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
+    if config.APPROVE_FILES:
+        preview = content[:80] + ("…" if len(content) > 80 else "")
+        return (f"⏸️ Требуется подтверждение. Запись файла: {path}\n"
+                f"Содержимое: {preview}\n"
+                f"Подтверди (вызови write_file снова с теми же аргументами) или откажи.")
+
     print(f"📄 Запись файла: {path}")
     eol = _dominant_eol(file_path)
     try:
@@ -241,7 +251,18 @@ def write_file(path: str, content: str, overwrite: bool = False):
             print(f"📄 Файл записан: {path}")
         return f'✅ Файл успешно записан' + _chunk_note(content)
     except Exception as e:
-        return f"❌ Ошибка при записи файла: {str(e)}"
+        # Подробная ошибка: модель должна понять, почему файл не создаётся
+        error_details = str(e)
+        if "PermissionError" in type(e).__name__ or "permission" in error_details.lower():
+            return (f"❌ Не удалось записать файл: {path}. Причина: нет прав на запись. "
+                    f"Проверь: 1) права на папку {file_path.parent}, 2) диск не переполнен, "
+                    f"3) файл не заблокирован другим процессом.")
+        elif "FileNotFoundError" in type(e).__name__:
+            return (f"❌ Не удалось записать файл: {path}. Причина: папка не найдена. "
+                    f"Проверь, что путь {file_path.parent} существует.")
+        else:
+            return (f"❌ Не удалось записать файл: {path}. Причина: {error_details}. "
+                    f"Проверь: 1) права на запись, 2) путь существует, 3) диск не переполнен.")
 
 @tool
 def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
@@ -285,6 +306,14 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
         return (f"❌ Фрагмент встречается {count} раз. Добавь больше контекста в old_text "
                 f"или поставь replace_all=True.")
 
+    # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
+    if config.APPROVE_FILES:
+        preview = old_text[:80] + ("…" if len(old_text) > 80 else "")
+        return (f"⏸️ Требуется подтверждение. Правка файла: {path}\n"
+                f"Заменю: {preview}\n"
+                f"На: {new_text[:80] + ('…' if len(new_text) > 80 else '')}\n"
+                f"Подтверди (вызови edit_file снова с теми же аргументами) или откажи.")
+
     new_content = text.replace(old_text, new_text)
     raw = file_path.read_bytes()
     has_bom = raw.startswith(b"\xef\xbb\xbf")
@@ -319,6 +348,14 @@ def append_file(path: str, content: str) -> str:
     if _looks_like_context_marker(content):
         print(f"⛔ append_file: content — пометка окна контекста, запись отклонена: {path}")
         return _context_marker_error("content", path)
+    
+    # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
+    if config.APPROVE_FILES:
+        preview = content[:80] + ("…" if len(content) > 80 else "")
+        return (f"⏸️ Требуется подтверждение. Допись в файл: {path}\n"
+                f"Содержимое: {preview}\n"
+                f"Подтверди (вызови append_file снова с теми же аргументами) или откажи.")
+
     file_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         existed = file_path.exists()
@@ -382,9 +419,23 @@ def file_exists(path: str):
     if file_path.exists():
         if file_path.is_file():
             print(f"📄 Файл найден: {path}")
+            # Сбрасываем кэш, если файл найден
+            _file_exists_cache.pop(path, None)
             return f'✅ Файл существует'
     
-    return f"❌ Файл не найден: '{path}'"
+    # Файл не найден — увеличиваем счётчик
+    count = _file_exists_cache.get(path, 0) + 1
+    _file_exists_cache[path] = count
+    
+    if count >= 3:
+        # Предупреждаем модель: файл не появляется после write_file
+        return (f"❌ Файл не найден: '{path}' (повторный запрос, {count} раз). "
+                f"Если ты только что вызвал write_file для этого файла — проверь, "
+                f"что write_file вернул успех. Если write_file вернул ошибку — "
+                f"прочитай её внимательно. Если файл всё равно не появляется — "
+                f"попробуй создать его через run_command (echo > file) или проверь права.")
+    else:
+        return f"❌ Файл не найден: '{path}'"
 
 @tool
 def dir_exists(path: str):

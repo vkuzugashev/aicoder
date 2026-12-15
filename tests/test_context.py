@@ -734,6 +734,41 @@ def test_micro_compact_works_with_many_messages(monkeypatch):
     assert stats["dropped"] == 0, "при работающем компакте вытеснение не нужно"
 
 
+
+
+# ===== Служебные реплики [СИСТЕМА] не вытесняются =====
+
+def test_is_system_note_detects_only_bracket_notes():
+    """[СИСТЕМА] в начале HumanMessage — служебная реплика; обычная — нет."""
+    assert ctx._is_system_note(HumanMessage(content="[СИСТЕМА] Ты зациклился"))
+    assert ctx._is_system_note(HumanMessage(content="  \n[СИСТЕМА] LOOP=YES?"))
+    assert not ctx._is_system_note(HumanMessage(content="Исправь баг в парсере"))
+    assert not ctx._is_system_note(HumanMessage(content="СИСТЕМА без скобок"))
+    assert not ctx._is_system_note(AIMessage(content="[СИСТЕМА] не HumanMessage"))
+    assert not ctx._is_system_note(ToolMessage(content="[СИСТЕМА] не HumanMessage",
+                                              tool_call_id="c1"))
+
+
+def test_fit_window_keeps_system_note_when_dropping(monkeypatch):
+    """При вытеснении [СИСТЕМА]-подсказка остаётся в окне, а не выбрасывается первой.
+
+    Реальный инцидент: подсказка детектора вытеснялась при заполненном окне
+    раньше, чем модель успевала её учесть (500+ компактов, детектор «молчит»).
+    """
+    monkeypatch.setattr(config, "COMPACT_START_PERCENT", 70)
+    monkeypatch.setattr(config, "MODEL_CONTEXT_CONTROL", False)
+    messages = [HumanMessage(content="задача")]
+    for i in range(40):
+        messages.extend(_tool_pair(f"call-{i}", "x" * 20000))
+    note = HumanMessage(content="[СИСТЕМА] Ты повторяешь один и тот же вызов 3 раз: read_file")
+    messages.append(note)
+    messages.append(_tool_pair("call-last", "y" * 20000)[0])
+    messages.append(_tool_pair("call-last", "y" * 20000)[1])
+
+    window, stats = ctx.fit_window(messages, budget=20000, max_count=None)
+    assert stats["dropped"] > 0, "при таком бюджете вытеснение обязано сработать"
+    assert any(m is note for m in window), "служебная реплика не должна вытесняться"
+
 # ===== Порог компакта соразмерен калибровке (factor) =====
 
 def test_compact_threshold_respects_calibration_factor(monkeypatch):

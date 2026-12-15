@@ -167,7 +167,24 @@ def test_detect_loop_below_threshold():
 
 
 def test_detect_loop_with_progress_no_loop():
-    """Повторяющиеся вызовы с «прогрессом» между ними (другие вызовы) — НЕ цикл."""
+    """Повторяющиеся вызовы с «прогрессом» (мутирующий вызов) между ними — НЕ цикл."""
+    calls = [
+        {"name": "read_file", "args": {"path": "a.go"}},
+        {"name": "edit_file", "args": {"path": "a.go", "old_text": "A", "new_text": "B"}},
+        {"name": "read_file", "args": {"path": "a.go"}},
+        {"name": "edit_file", "args": {"path": "a.go", "old_text": "C", "new_text": "D"}},
+        {"name": "read_file", "args": {"path": "a.go"}},
+    ]
+    # Между read_file есть edit_file (реальный прогресс) → нет цикла
+    assert loopdet.detect_loop(calls, threshold=3, window=6) is None
+
+
+def test_detect_loop_reads_without_mutations_is_loop():
+    """Чередование read/run_command без единой правки — цикл: прогресса нет.
+
+    Раньше прогрессом считался ЛЮБОЙ другой вызов, поэтому такая карусель
+    не ловилась (реальный инцидент: 61 минута однотипных чтений).
+    """
     calls = [
         {"name": "read_file", "args": {"path": "a.go"}},
         {"name": "run_command", "args": {"command": "ls"}},
@@ -175,8 +192,9 @@ def test_detect_loop_with_progress_no_loop():
         {"name": "run_command", "args": {"command": "ls"}},
         {"name": "read_file", "args": {"path": "a.go"}},
     ]
-    # Между read_file есть run_command (прогресс) → нет цикла
-    assert loopdet.detect_loop(calls, threshold=3, window=6) is None
+    key = loopdet.detect_loop(calls, threshold=3, window=6)
+    assert key is not None
+    assert "read_file" in key
 
 
 def test_detect_loop_no_progress_is_loop():
@@ -673,3 +691,343 @@ def test_detect_loop_pattern_different_args_not_loop():
     ]
     result = loopdet.detect_loop(calls, 3, 10)
     assert result is None
+
+
+# ===== Детекция «карусели» (период 3..6) =====
+
+def _read(cur, start, end):
+    return {"name": "read_file", "args": {"path": cur, "start_line": start, "end_line": end}}
+
+
+def test_detect_loop_rotation_4cycle_is_loop():
+    """Реальный инцидент: 4 диапазона одного файла по кругу, 3 круга — цикл."""
+    cycle = [
+        _read("v1.cs", 1, 78),
+        _read("v1.cs", 79, 198),
+        _read("v1.cs", 199, 342),
+        _read("v1.cs", 343, 527),
+    ]
+    key = loopdet.detect_loop(cycle * 3, threshold=3, window=12)
+    assert key is not None
+    assert key.count(" → ") == 3, "в описании цикла должно быть 4 вызова"
+    assert "start_line=199" in key
+
+
+def test_detect_loop_rotation_3cycle_is_loop():
+    """Три разных вызова по кругу трижды — цикл (период 3)."""
+    cycle = [
+        {"name": "read_file", "args": {"path": "a.go", "start_line": 1, "end_line": 100}},
+        {"name": "read_file", "args": {"path": "a.go", "start_line": 101, "end_line": 200}},
+        {"name": "search_codebase", "args": {"queries": ["Foo"]}},
+    ]
+    key = loopdet.detect_loop(cycle * 3, threshold=3, window=12)
+    assert key is not None
+    assert "search_codebase" in key
+
+
+def test_detect_loop_rotation_two_rounds_not_loop():
+    """Два круга по 4 вызова — ещё не цикл при threshold=3."""
+    cycle = [
+        _read("v1.cs", 1, 78),
+        _read("v1.cs", 79, 198),
+        _read("v1.cs", 199, 342),
+        _read("v1.cs", 343, 527),
+    ]
+    assert loopdet.detect_loop(cycle * 2, threshold=3, window=12) is None
+
+
+def test_detect_loop_window6_misses_rotation_window12_catches():
+    """Окно 6 не видит карусель периода 4, окно 12 — видит (защита дефолта)."""
+    cycle = [
+        _read("v1.cs", 1, 78),
+        _read("v1.cs", 79, 198),
+        _read("v1.cs", 199, 342),
+        _read("v1.cs", 343, 527),
+    ]
+    calls = cycle * 5
+    assert loopdet.detect_loop(calls, threshold=3, window=6) is None
+    assert loopdet.detect_loop(calls, threshold=3, window=12) is not None
+
+
+def test_chunked_reading_full_file_once_not_loop():
+    """Один проход по файлу четырьмя диапазонами — не цикл (нет повторов)."""
+    calls = [
+        _read("v1.cs", 1, 78),
+        _read("v1.cs", 79, 198),
+        _read("v1.cs", 199, 342),
+        _read("v1.cs", 343, 527),
+    ]
+    assert loopdet.detect_loop(calls, threshold=3, window=12) is None
+
+
+# ===== is_mutating / describe_tail =====
+
+def test_is_mutating_writes_and_plan():
+    assert loopdet.is_mutating("write_file")
+    assert loopdet.is_mutating("edit_file")
+    assert loopdet.is_mutating("append_file")
+    assert loopdet.is_mutating("START_ITEM")
+    assert not loopdet.is_mutating("read_file")
+    assert not loopdet.is_mutating("run_command")
+    assert not loopdet.is_mutating("")
+    assert not loopdet.is_mutating(None)
+
+
+def test_describe_tail_shows_names_and_ranges():
+    text = loopdet.describe_tail([
+        {"name": "read_file", "args": {"path": "src/v1.cs", "start_line": 40, "end_line": 199}},
+        {"name": "write_file", "args": {"path": "src/x.cs"}},
+        {"name": "read_file", "args": {}},
+    ])
+    assert "read_file(v1.cs:40-199)" in text
+    assert "write_file(x.cs)" in text
+    assert "read_file()" in text
+
+
+def test_describe_tail_limit_and_empty():
+    assert loopdet.describe_tail([]) == ""
+    calls = [{"name": f"t{i}", "args": {}} for i in range(20)]
+    text = loopdet.describe_tail(calls, 3)
+    assert "t19" in text and "t17" in text and "t16" not in text
+
+
+def test_describe_tail_truncates_long_values():
+    long_path = "a/" * 60 + "file.cs"
+    text = loopdet.describe_tail([{"name": "read_file", "args": {"path": long_path}}])
+    assert len(text) < 80
+
+
+# ===== Тексты подсказок для цикла из нескольких вызовов =====
+
+def test_loop_nudge_cycle_text_mentions_rotation():
+    key = "read_file path=a.go start_line=1 → read_file path=a.go start_line=101"
+    text = loopdet.loop_nudge(key, 3)
+    assert "по кругу" in text
+    assert "микро-компакт" in text
+
+
+def test_loop_stop_note_cycle_text():
+    key = "read_file(path=a) → read_file(path=b)"
+    text = loopdet.loop_stop_note(key, 4)
+    assert "последовательность вызовов" in text
+    assert "4" in text
+
+
+def test_loop_ask_note_cycle_text():
+    key = "read_file(path=a) → read_file(path=b)"
+    text = loopdet.loop_ask_note(key, 5)
+    assert "последовательность вызовов" in text
+    assert "LOOP=YES" in text and "LOOP=NO" in text
+
+
+# ===== detect_reread: карусель со сдвигом диапазона =====
+# Реальный инцидент (лог 2026-12-14): ~270 чтений v1/SynchroService.cs за час,
+# границы всё время разные (40–77 → 40–78 → 39–78 → 78–199 …), ноль правок.
+
+def _rf(path, start=0, end=0):
+    args = {"path": path}
+    if start:
+        args["start_line"] = start
+    if end:
+        args["end_line"] = end
+    return {"name": "read_file", "args": args}
+
+
+def _incident_reads(path="src/v1.cs"):
+    """Точная последовательность из инцидента (сдвиг границ на 1–2 строки)."""
+    return [
+        _rf(path, 1, 100), _rf(path, 100, 200), _rf(path, 199, 300),
+        _rf(path, 300, 420), _rf(path, 420, 527), _rf(path, 24, 102),
+        _rf(path, 39, 78), _rf(path, 40, 77), _rf(path, 78, 199),
+        _rf(path, 199, 342),
+    ]
+
+
+def test_detect_reread_shifted_ranges_caught():
+    """Сдвиг диапазона не ловится detect_loop, но ловится detect_reread."""
+    calls = _incident_reads()
+    assert loopdet.detect_loop(calls, threshold=3, window=12) is None
+    key = loopdet.detect_reread(calls, max_reads=3, overlap=90, window=0)
+    assert key is not None
+    assert key.startswith("reread:")
+    assert "v1.cs" in key
+
+
+def test_detect_reread_chunked_reading_not_loop():
+    """Порционный обход нового файла (1–200, 201–400, 401–600) — не цикл."""
+    calls = [
+        _rf("big.cs", 1, 200),
+        _rf("big.cs", 201, 400),
+        _rf("big.cs", 401, 600),
+        _rf("big.cs", 601, 800),
+    ]
+    assert loopdet.detect_reread(calls, max_reads=3, overlap=90) is None
+
+
+def test_detect_reread_two_files_not_loop():
+    """Разные файлы не мешают друг другу: v1 и v2 — не повтор одного файла."""
+    calls = [
+        _rf("src/v1.cs", 1, 200), _rf("src/v1.cs", 201, 400),
+        _rf("src/v2.cs", 1, 200), _rf("src/v2.cs", 201, 400),
+    ]
+    assert loopdet.detect_reread(calls, max_reads=3, overlap=90) is None
+
+
+def test_detect_reread_edit_resets_coverage():
+    """Правка файла сбрасывает покрытие: после edit чтение того же места законно."""
+    calls = [
+        _rf("a.cs", 1, 200), _rf("a.cs", 1, 200),
+        {"name": "edit_file", "args": {"path": "a.cs", "old_text": "A", "new_text": "B"}},
+        _rf("a.cs", 1, 200), _rf("a.cs", 1, 200),
+    ]
+    assert loopdet.detect_reread(calls, max_reads=3, overlap=90) is None
+
+
+def test_detect_reread_respects_window():
+    """Старые чтения вне окна не учитываются."""
+    calls = _incident_reads() + [{"name": "run_command", "args": {"command": "ls"}} for _ in range(10)]
+    assert loopdet.detect_reread(calls, max_reads=3, overlap=90, window=5) is None
+
+
+def test_reread_nudge_text():
+    text = loopdet.reread_nudge("reread:src/v1.cs", 4)
+    assert "v1.cs" in text
+    assert "4" in text
+    assert "ДЕЙСТВИЮ" in text
+
+
+def test_overlap_helpers():
+    assert loopdet.overlap_percent([(1, 100)], 40, 120) == 75  # 61 из 81 строки
+    assert loopdet.overlap_percent([(1, 100)], 200, 300) == 0
+    assert loopdet.overlap_percent([(1, 50), (51, 100)], 1, 100) == 100
+    assert loopdet.merge_ranges([(1, 10), (5, 20), (30, 40)]) == [(1, 20), (30, 40)]
+    assert loopdet.read_span({}) == (1, 10 ** 9)          # без границ — «весь файл»
+    assert loopdet.read_span({"start_line": 5, "end_line": 0}) == (5, 10 ** 9)
+    assert loopdet.read_span({"start_line": 10, "end_line": 5}) is None
+
+
+def test_reread_count_per_path():
+    calls = _incident_reads()
+    assert agent_mod._reread_count(calls, "reread:src/v1.cs") == 10
+    calls.append({"name": "edit_file", "args": {"path": "src/v1.cs"}})
+    assert agent_mod._reread_count(calls, "reread:src/v1.cs") == 0
+
+
+def test_call_model_reread_nudge_first_time(monkeypatch):
+    """Первый повтор чтения файла со сдвигом → подталкивание (nudge), key=reread:..."""
+    monkeypatch.setattr(config, "LOOP_DETECT", True)
+    monkeypatch.setattr(config, "LOOP_THRESHOLD", 99)       # точный детектор отключаем
+    monkeypatch.setattr(config, "LOOP_WINDOW", 0)
+    monkeypatch.setattr(config, "READ_PATH_BLOCK", 3)
+    monkeypatch.setattr(config, "READ_PATH_OVERLAP_PERCENT", 90)
+    monkeypatch.setattr(config, "AUTO_CONTINUE", False)
+    history = []
+    for i, call in enumerate(_incident_reads()[:5]):
+        history.append(_ai_with_calls({**call, "id": str(i)}))
+        history.append(ToolMessage(content="ok", tool_call_id=str(i), name="read_file"))
+    response = AIMessage(content="", tool_calls=[
+        {"name": "read_file", "args": {"path": "src/v1.cs", "start_line": 199, "end_line": 300}, "id": "x"}
+    ])
+    _setup_call_model(monkeypatch, response)
+    result = _run_call_model({"messages": history + [response], "loop_nudged": 0})
+    assert result.get("loop_nudged") == 1
+    notes = [m for m in result["messages"] if isinstance(m, HumanMessage)]
+    assert any("повторно" in str(m.content) for m in notes)
+
+
+# ===== бюджет действий: жёсткий предохранитель =====
+
+def test_action_limit_uses_hard_limit_when_budget_off(monkeypatch):
+    """MAX_ACTIONS_PER_TURN=0 не отключает защиту: действует ACTIONS_HARD_LIMIT."""
+    monkeypatch.setattr(config, "MAX_ACTIONS_PER_TURN", 0)
+    monkeypatch.setattr(config, "ACTIONS_HARD_LIMIT", 400)
+    limits = [n for n in (config.MAX_ACTIONS_PER_TURN, config.ACTIONS_HARD_LIMIT) if n]
+    assert min(limits) == 400
+
+
+def test_action_limit_takes_smaller(monkeypatch):
+    monkeypatch.setattr(config, "MAX_ACTIONS_PER_TURN", 80)
+    monkeypatch.setattr(config, "ACTIONS_HARD_LIMIT", 400)
+    limits = [n for n in (config.MAX_ACTIONS_PER_TURN, config.ACTIONS_HARD_LIMIT) if n]
+    assert min(limits) == 80
+
+
+
+# ===== read_file: блокировка чтения того же места со сдвигом границ =====
+# Дублирует detect_reread на уровне инструмента: модель обходит детектор в графе
+# (например, пока подсказка вытеснена), но инструмент отказывает сам.
+
+def _read_shift_tool(tmp_path, monkeypatch, spans):
+    """Прогоняет read_file по списку (start, end); возвращает список результатов."""
+    from mycoder.tools import file_tools as ft
+    from mycoder.utils import sandbox
+
+    (tmp_path / "big.txt").write_text("\n".join(f"line {i}" for i in range(1, 601)), encoding="utf-8")
+    monkeypatch.setattr(config, "WORK_DIR", tmp_path)
+    ft.WORK_DIR = tmp_path
+    sandbox.reset_cache()
+    ft.reset_read_cache()
+    try:
+        return [ft.read_file.func(str(tmp_path / "big.txt"), s, e) for s, e in spans]
+    finally:
+        ft.reset_read_cache()
+        sandbox.reset_cache()
+
+
+def test_read_file_blocks_shifted_range_repeat(tmp_path, monkeypatch):
+    """40–77 → 40–78 → 39–78: третий повтор отклоняется (READ_PATH_BLOCK=3)."""
+    monkeypatch.setattr(config, "READ_PATH_WARN", 2)
+    monkeypatch.setattr(config, "READ_PATH_BLOCK", 3)
+    monkeypatch.setattr(config, "READ_PATH_OVERLAP_PERCENT", 90)
+    monkeypatch.setattr(config, "READ_REPEAT_WARN", 0)
+    monkeypatch.setattr(config, "READ_REPEAT_BLOCK", 0)
+    results = _read_shift_tool(tmp_path, monkeypatch, [(40, 77), (40, 78), (39, 78), (40, 77)])
+    assert not results[0].startswith("⛔")
+    assert "повтор #2" in results[1] or "⚠️" in results[1], "со 2-го повтора — предупреждение"
+    assert results[2].startswith("⛔"), "3-й повтор со сдвигом границ — отказ"
+    assert "уже прочитаны" in results[2]
+    assert results[3].startswith("⛔")
+
+
+def test_read_file_allows_sequential_new_regions(tmp_path, monkeypatch):
+    """Порционный обход (1–200, 201–400, 401–600) не блокируется никогда."""
+    monkeypatch.setattr(config, "READ_PATH_WARN", 2)
+    monkeypatch.setattr(config, "READ_PATH_BLOCK", 3)
+    monkeypatch.setattr(config, "READ_PATH_OVERLAP_PERCENT", 90)
+    monkeypatch.setattr(config, "READ_REPEAT_WARN", 0)
+    monkeypatch.setattr(config, "READ_REPEAT_BLOCK", 0)
+    results = _read_shift_tool(
+        tmp_path, monkeypatch, [(1, 200), (201, 400), (401, 600)])
+    for i, res in enumerate(results):
+        assert not res.startswith("⛔"), f"чтение #{i + 1} не должно блокироваться"
+        assert "⚠️" not in res, f"чтение новых участков #{i + 1} — не повтор"
+
+
+def test_read_file_edit_resets_path_coverage(tmp_path, monkeypatch):
+    """После правки файла перечитывание того же места разрешено (покрытие сброшено)."""
+    from mycoder.tools import file_tools as ft
+    from mycoder.utils import sandbox
+
+    monkeypatch.setattr(config, "READ_PATH_WARN", 2)
+    monkeypatch.setattr(config, "READ_PATH_BLOCK", 2)
+    monkeypatch.setattr(config, "READ_PATH_OVERLAP_PERCENT", 90)
+    monkeypatch.setattr(config, "READ_REPEAT_WARN", 0)
+    monkeypatch.setattr(config, "READ_REPEAT_BLOCK", 0)
+    (tmp_path / "a.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    monkeypatch.setattr(config, "WORK_DIR", tmp_path)
+    ft.WORK_DIR = tmp_path
+    sandbox.reset_cache()
+    ft.reset_read_cache()
+    try:
+        first = ft.read_file.func(str(tmp_path / "a.txt"), 1, 3)
+        second = ft.read_file.func(str(tmp_path / "a.txt"), 1, 3)
+        assert not first.startswith("⛔")
+        assert second.startswith("⛔"), "повтор без правки — отказ"
+        ft.write_file.func(str(tmp_path / "a.txt"), "alpha\nBETA\ngamma\n", overwrite=True)
+        after = ft.read_file.func(str(tmp_path / "a.txt"), 1, 3)
+        assert not after.startswith("⛔"), "после правки читать законно"
+        assert "BETA" in after
+    finally:
+        ft.reset_read_cache()
+        sandbox.reset_cache()
+

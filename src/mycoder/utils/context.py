@@ -79,6 +79,12 @@ def _clip_tool_outputs(messages: Sequence[BaseMessage]) -> Tuple[List[BaseMessag
 
 # По этому префиксу узнаётся уже свёрнутый вывод: повторный проход его не тронет
 COMPACT_TAG = "[микро-компакт]"
+# Пометка в свёрнутом выводе: данные УЖЕ получены, перечитывать их не нужно.
+# Без неё модель трактует свёрнутый вывод как «данные потеряны» и повторяет
+# тот же вызов — самоподдерживающийся цикл (реальный инцидент).
+COMPACT_REPEAT_HINT = ("содержимое уже получено — повторный вызов с теми же аргументами "
+                       "вернёт тот же результат, перечитывать не нужно")
+
 # Аварийная ступень сжатия: тело старого вывода заменяется этой меткой
 COMPRESS_TAG = "[вывод инструмента сжат"
 # Модель явно попросила удалить вывод из контекста (инструмент drop_context).
@@ -167,7 +173,8 @@ def _micro_compact(messages: List[BaseMessage], budget: int = 0) -> Tuple[List[B
         if len(text) <= floor or text.startswith(COMPACT_TAG):
             continue
         name, args = index.get(msg.tool_call_id, ("", {}))
-        note = f"{COMPACT_TAG} {_reference(name, args, msg)} · было {len(text)} симв."
+        note = (f"{COMPACT_TAG} {_reference(name, args, msg)} · было {len(text)} симв. · "
+                f"{COMPACT_REPEAT_HINT}")
         body = _excerpt(text, max(0, config._compact_excerpt_chars - len(note) - 1))
         out[i] = msg.model_copy(update={"content": f"{note}\n{body}" if body else note})
         compacted += 1
@@ -513,11 +520,26 @@ def _compress_old_tool_outputs(messages: List[BaseMessage], budget: int = 0) -> 
     for i in targets:
         msg = out[i]
         text = msg.content if isinstance(msg.content, str) else str(msg.content)
-        if len(text) <= 120 or text.startswith(COMPACT_TAG):
+        if len(text) <= 120 or text.startswith((COMPACT_TAG, COMPRESS_TAG)):
             continue
-        out[i] = msg.model_copy(update={"content": f"[вывод инструмента сжат: {len(text)} симв.]"})
+        out[i] = msg.model_copy(update={"content": (
+            f"{COMPRESS_TAG}: {len(text)} симв.] {COMPACT_REPEAT_HINT}.")})
         compressed += 1
     return out, compressed
+
+
+def _is_system_note(msg: Any) -> bool:
+    """
+    Служебная реплика детектора/остановки: HumanMessage, начинающийся с «[СИСТЕМА]».
+
+    Такие сообщения — единственный канал, которым агент сообщает модели «ты зациклился,
+    смени подход». Их нельзя вытеснять: при заполненном окне подсказка исчезала раньше,
+    чем модель успевала её учесть (реальный инцидент: 500+ компактов, детектор молчит).
+    """
+    if not isinstance(msg, HumanMessage):
+        return False
+    text = msg.content if isinstance(msg.content, str) else str(msg.content)
+    return text.lstrip().startswith("[СИСТЕМА]")
 
 
 def _call_ids(msg: Any) -> list:
@@ -643,7 +665,7 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
         for i, m in enumerate(tail):
             if approx <= limit or len(tail) - dropped <= 1:
                 break
-            if m is last_human:
+            if m is last_human or _is_system_note(m):
                 continue
             approx -= per[i]
             keep[i] = False

@@ -367,6 +367,57 @@ def _loop_count(calls: list, key: str) -> int:
     return sum(1 for c in calls if loopdet.call_key(c.get("name", ""), c.get("args", {})) == key)
 
 
+def _reread_count(calls: list, key: str) -> int:
+    """Сколько раз файл из ключа `reread:<path>` читался (для сообщения)."""
+    path = str(key or "").split(":", 1)[-1]
+    count = 0
+    for c in calls:
+        if loopdet.is_mutating(c.get("name", "")):
+            count = 0          # файл правили — счёт с нуля
+        elif str(c.get("name", "")).strip().lower() == "read_file" and loopdet._call_path(c) == path:
+            count += 1
+    return count
+
+
+def _loop_guard(state: AgentState, response: AIMessage, calls: list, key: str):
+    """
+    Единая обработка зацикливания: подталкивание → вопрос LOOP=YES/NO → graceful stop.
+
+    Используется двумя сигналами: `detect_loop` (повтор точного вызова/карусель) и
+    `detect_reread` (повторное чтение одного файла со сдвигом диапазона). Возвращает
+    dict-обновление состояния, если ход надо скорректировать, иначе None.
+    """
+    is_reread = str(key or "").startswith("reread:")
+    count = _reread_count(calls, key) if is_reread else _loop_count(calls, key)
+    nudged = state.get("loop_nudged", 0) or 0
+    if nudged == 0:
+        logger.warning(f"Loop detected (#{count}x): {key} — подталкивание")
+        text = (loopdet.reread_nudge(key, count) if is_reread
+                else loopdet.loop_nudge(key, count))
+        return {"messages": [response, HumanMessage(content=text)], "loop_nudged": 1}
+    # Повторное зацикливание: сначала спрашиваем модель (LOOP=YES/NO),
+    # ответ решает — стоп или продолжение; вопроса не больше одного за ход
+    # и не больше LOOP_MAX_OVERRIDES отклонений. Затем — graceful stop.
+    asked = state.get("loop_asked", 0) or 0
+    overrides = state.get("loop_overrides", 0) or 0
+    if (config.LOOP_ASK and asked == 0
+            and overrides < config.LOOP_MAX_OVERRIDES):
+        logger.warning(f"Loop persists (#{count}x): {key} — спрашиваю модель")
+        say(f"   ⚠️ Зацикливание ({count}x): `{key[:80]}` — спрашиваю модель (LOOP=YES/NO)...")
+        ask = HumanMessage(content=loopdet.loop_ask_note(key, count))
+        return {"messages": [response, ask], "loop_asked": 1, "loop_key": key}
+    # Graceful stop: вопрос выключен/исчерпан или отклонения исчерпаны
+    logger.warning(f"Loop persists (#{count}x): {key} — graceful stop")
+    what = (f"файл `{str(key).split(':', 1)[-1]}` перечитывался {count} раз без правок"
+            if is_reread else f"вызов `{key}` повторился {count} раз")
+    stop_msg = AIMessage(content=(
+        f"⏹ Остановился: зацикливание — {what}. "
+        f"Не буду повторять. Сделанное в этом ходе сохранено. "
+        f"Продолжи с другого подхода или уточни задачу."
+    ))
+    return {"messages": [response, stop_msg]}
+
+
 async def call_model(state: AgentState) -> dict:
     """Вызов модели: системный блок + окно диалога, вписанное в бюджет контекста"""
     messages = list(state["messages"])
@@ -488,40 +539,30 @@ async def call_model(state: AgentState) -> dict:
     # Защита от зацикливания: если модель повторяет один и тот же вызов инструментов
     # LOOP_THRESHOLD раз в последних LOOP_WINDOW вызовах — подталкивание; при повторном
     # зацикливании — graceful stop (резюме без tool_calls, should_continue вернёт END).
+    # Отдельный сигнал detect_reread ловит «карусель» со сдвигом диапазона:
+    # один и тот же файл читается повторно (40–77 → 40–78 → 39–78 …) без правок.
     if config.LOOP_DETECT:
         new_calls = getattr(response, "tool_calls", None) or []
         if new_calls:
             history = _turn_tool_calls(messages)
             history.extend({"name": tc.get("name", ""), "args": tc.get("args", {})} for tc in new_calls)
             logger.info(f"Loop check: {len(history)} calls in history, threshold={config.LOOP_THRESHOLD}, window={config.LOOP_WINDOW}")
+            # Сводка хвоста (только name + короткий аргумент): по ней в логе видна
+            # «карусель», даже если детектор по каким-то причинам промолчал.
+            logger.debug(f"Loop tail ({min(12, len(history))}): {loopdet.describe_tail(history, 12)}")
             loop_key = loopdet.detect_loop(history, config.LOOP_THRESHOLD, config.LOOP_WINDOW)
+            # Повторное чтение того же файла со сдвигом диапазона — второй сигнал,
+            # не зависящий от точных start_line/end_line (см. loops.detect_reread).
+            if not loop_key and getattr(config, "READ_PATH_BLOCK", 0):
+                loop_key = loopdet.detect_reread(
+                    history, config.READ_PATH_BLOCK,
+                    config.READ_PATH_OVERLAP_PERCENT, config.LOOP_WINDOW)
+                if loop_key:
+                    logger.warning(f"Re-read detected: {loop_key}")
             if loop_key:
-                logger.warning(f"Loop detected: {loop_key}")
-                nudged = state.get("loop_nudged", 0) or 0
-                count = _loop_count(history, loop_key)
-                if nudged == 0:
-                    logger.warning(f"Loop detected (#{count}x): {loop_key} — подталкивание")
-                    nudge = HumanMessage(content=loopdet.loop_nudge(loop_key, count))
-                    return {"messages": [response, nudge], "loop_nudged": 1}
-                # Повторное зацикливание: сначала спрашиваем модель (LOOP=YES/NO),
-                # ответ решает — стоп или продолжение; вопроса не больше одного за ход
-                # и не больше LOOP_MAX_OVERRIDES отклонений. Затем — graceful stop.
-                asked = state.get("loop_asked", 0) or 0
-                overrides = state.get("loop_overrides", 0) or 0
-                if (config.LOOP_ASK and asked == 0
-                        and overrides < config.LOOP_MAX_OVERRIDES):
-                    logger.warning(f"Loop persists (#{count}x): {loop_key} — спрашиваю модель")
-                    say(f"   ⚠️ Зацикливание ({count}x): `{loop_key[:80]}` — спрашиваю модель (LOOP=YES/NO)...")
-                    ask = HumanMessage(content=loopdet.loop_ask_note(loop_key, count))
-                    return {"messages": [response, ask], "loop_asked": 1, "loop_key": loop_key}
-                # Graceful stop: вопрос выключен/исчерпан или отклонения исчерпаны
-                logger.warning(f"Loop persists (#{count}x): {loop_key} — graceful stop")
-                stop_msg = AIMessage(content=(
-                    f"⏹ Остановился: зацикливание — вызов `{loop_key}` повторился {count} раз. "
-                    f"Не буду повторять. Сделанное в этом ходе сохранено. "
-                    f"Продолжи с другого подхода или уточни задачу."
-                ))
-                return {"messages": [response, stop_msg]}
+                guard = _loop_guard(state, response, history, loop_key)
+                if guard is not None:
+                    return guard
 
     return {"messages": [response]}
 
@@ -546,13 +587,12 @@ class RetryableModelError(Exception):
         super().__init__(f"{type(exc).__name__}: {exc}")
 
 
-class RetryableModelError(Exception):
-    """Временная ошибка вызова модели (429/5xx/сеть): подлежит повтору."""
+class _ActionBudgetExceeded(Exception):
+    """Исчерпан бюджет вызовов инструментов за ход (MAX_ACTIONS_PER_TURN)."""
 
-    def __init__(self, exc: BaseException, status: Optional[int] = None):
-        self.exc = exc
-        self.status = status
-        super().__init__(f"{type(exc).__name__}: {exc}")
+    def __init__(self, count: int):
+        self.count = count
+        super().__init__(f"MAX_ACTIONS_PER_TURN={count}")
 
 
 def _http_status(exc: BaseException) -> Optional[int]:
@@ -1133,6 +1173,26 @@ class ModernAgent:
         except Exception:
             pass
 
+    async def _note_budget_stop(self, cfg: dict) -> None:
+        """
+        Пометка в тред после graceful stop по MAX_ACTIONS_PER_TURN.
+
+        В отличие от RECURSION_LIMIT срабатывает по числу ВЫЗОВОВ инструментов,
+        а не шагов графа: даже при большом/отключённом RECURSION_LIMIT ход не
+        может длиться бесконечно (реальный инцидент: 541 вызов за 61 минуту).
+        """
+        try:
+            note = HumanMessage(content=(
+                f"[СИСТЕМА] Ход остановлен: достигнут бюджет действий "
+                f"(MAX_ACTIONS_PER_TURN={config.MAX_ACTIONS_PER_TURN} вызовов инструментов). "
+                f"Сделанное сохранено. Продолжай с незавершённого места, не повторяя "
+                f"выполненные шаги. Если задача большая — разбей её на меньшие части "
+                f"(пункт плана на 5–10 вызовов) или увеличь MAX_ACTIONS_PER_TURN."
+            ))
+            await self.graph.aupdate_state(cfg, {"messages": [note]}, as_node="agent")
+        except Exception as e:
+            logger.warning(f"Budget stop note failed: {type(e).__name__}: {e}")
+
     async def _stream_turn(self, user_input: str, cfg: dict, log: TurnLog) -> Optional[str]:
         """Стрим графа с печатью: [AI], [TOOL], индикатор окна. Прерывается отменой задачи."""
         full = ""
@@ -1189,11 +1249,22 @@ class ModernAgent:
 
                 # Отдельно от текста: модель вполне может вернуть и пояснение, и вызовы
                 if hasattr(msg, 'tool_calls') and msg.tool_calls:
+                    # Бюджет действий на ход: по числу вызовов, а не шагов графа.
+                    # Проверяем ДО фиксации вызова и учитываем весь батч сразу —
+                    # иначе пачка из нескольких tool_calls перескакивает лимит.
+                    # Потолок = меньший из MAX_ACTIONS_PER_TURN и ACTIONS_HARD_LIMIT:
+                    # жёсткий предел действует даже при отключённом/задранном в .env
+                    # бюджете (реальный инцидент: 541 вызов за час).
+                    limits = [n for n in (config.MAX_ACTIONS_PER_TURN,
+                                          config.ACTIONS_HARD_LIMIT) if n]
+                    action_limit = min(limits) if limits else 0
                     for tc in msg.tool_calls:
                         name = tc.get('name', '')
                         if not name or tc.get('id') in seen_calls:
                             continue
                         seen_calls.add(tc.get('id'))
+                        if action_limit and len(log.actions) >= action_limit:
+                            raise _ActionBudgetExceeded(len(log.actions))
                         log.call(tc)
                         logger.info(f"Tool call: {name} {tc.get('args', {})}")
                         _emit(f"[TOOL] {name}...", blank=False)
@@ -1245,6 +1316,21 @@ class ModernAgent:
                            log.tools_used, fill, interrupted=True)
             logger.warning(f"Turn stopped by recursion limit after {log.elapsed:.1f}s: "
                            f"actions={len(log.actions)}")
+            self._write_transcript(log, "stopped")
+            return None
+
+        except _ActionBudgetExceeded as exc:
+            # Бюджет действий хода исчерпан: graceful stop с резюме и пометкой в тред.
+            log.reason = f"бюджет действий (MAX_ACTIONS_PER_TURN={config.MAX_ACTIONS_PER_TURN})"
+            log.elapsed = time.time() - log.started
+            _emit("\n" + "\n".join(log.summary(config.INTERRUPT_SUMMARY_CHARS)), blank=True)
+            await self._note_budget_stop(cfg)
+            fill = ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT) if CTX_INFO else 0
+            _show_fill(final=True)
+            metrics.record(False, CTX_INFO.get("tokens", 0), log.elapsed,
+                           log.tools_used, fill, interrupted=True)
+            logger.warning(f"Turn stopped by action budget after {log.elapsed:.1f}s: "
+                           f"actions={exc.count}, limit={config.MAX_ACTIONS_PER_TURN}")
             self._write_transcript(log, "stopped")
             return None
 

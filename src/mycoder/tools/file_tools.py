@@ -15,6 +15,88 @@ WORK_DIR = config.WORK_DIR
 # Кэш для file_exists: если файл не найден N раз подряд — предупреждаем модель
 _file_exists_cache: dict = {}  # {path: count}
 
+# Кэш повторов read_file: {(путь, mtime_ns, размер, start, end): count}.
+# Модель видит в окне свёрнутый вывод ([микро-компакт]) и читает то же место
+# заново, хотя данные уже были получены. Повтор неизменённого диапазона
+# не даёт новой информации — предупреждаем, а затем отказываем.
+_read_repeat_cache: dict = {}
+
+# Покрытие файла за текущий ход: {(путь, mtime_ns, размер): [(start, end), ...]}.
+# Ловит «карусель» со сдвигом диапазона: 40–77 → 40–78 → 39–78 — точный отпечаток
+# каждый раз новый, а прочитанное место одно и то же. Храним интервалы строк,
+# чтобы новый диапазон считался повтором только при высоком перекрытии
+# (READ_PATH_OVERLAP_PERCENT): порционное чтение новых участков не блокируется.
+_read_coverage: dict = {}
+_read_path_counts: dict = {}
+
+
+def reset_read_cache() -> None:
+    """Сброс кэша повторов read_file (тесты, смена рабочей папки)."""
+    _read_repeat_cache.clear()
+    _read_coverage.clear()
+    _read_path_counts.clear()
+    _file_exists_cache.clear()
+
+
+def _read_fingerprint(file_path, start: int, end: int):
+    """Ключ повтора: путь + mtime/размер (файл не менялся) + запрошенный диапазон."""
+    try:
+        st = file_path.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = (0, 0)
+    return (str(file_path).lower(), *stamp, start, end)
+
+
+def _repeat_note(count: int, path: str, start: int, end: int) -> str:
+    """Предупреждение о повторном чтении неизменённого диапазона."""
+    rng = f"{start}–{end}" if end else f"с {start}"
+    return (f"\n⚠️ Повторное чтение того же места (раз {count}): '{path}', строки {rng}. "
+            f"Файл не менялся с прошлого чтения — новых данных этот вызов не даёт. "
+            f"Работай с тем, что уже прочитано (даже если вывод свёрнут пометкой "
+            f"контекста), либо читай ДРУГОЙ диапазон, либо меняй файл.")
+
+
+def _forget_reads(file_path) -> None:
+    """
+    Сброс кэша повторов для файла после записи/правки.
+
+    mtime+размер обычно меняются, но перезапись тем же объёмом в пределах
+    одной наносекунды дала бы «тот же» отпечаток — поэтому инвалидируем явно.
+    Сбрасываем и покрытие строк: после правки перечитывать законно.
+    """
+    prefix = str(file_path).lower()
+    for key in [k for k in _read_repeat_cache if k[0] == prefix]:
+        _read_repeat_cache.pop(key, None)
+    for key in [k for k in _read_coverage if k[0] == prefix]:
+        _read_coverage.pop(key, None)
+    for key in [k for k in _read_path_counts if k[0] == prefix]:
+        _read_path_counts.pop(key, None)
+
+
+def _merge_spans(spans: list) -> list:
+    """Склеивает пересекающиеся/смежные интервалы строк."""
+    out = []
+    for start, end in sorted(spans):
+        if out and start <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
+        else:
+            out.append((start, end))
+    return out
+
+
+def _overlap_percent(spans: list, start: int, end: int) -> int:
+    """Сколько процентов диапазона [start, end] уже покрыто spans."""
+    total = end - start + 1
+    if total <= 0:
+        return 0
+    covered = 0
+    for a, b in _merge_spans(spans):
+        lo, hi = max(a, start), min(b, end)
+        if hi >= lo:
+            covered += hi - lo + 1
+    return int(100 * min(covered, total) / total)
+
 
 def read_text_auto(path) -> Tuple[str, str]:
     """
@@ -197,6 +279,45 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
     if s > total:
         return f"⚠️ start_line={s} за концом файла (всего {total} строк)"
 
+    # Защита от «карусели со сдвигом диапазона»: тот же неизменённый файл, другой
+    # (но почти полностью уже прочитанный) диапазон. Точный отпечаток ниже такой
+    # вызов не ловит — 40–77 и 40–78 это разные ключи. Здесь повтор считается по
+    # ПЕРЕКРЫТИЮ с уже прочитанным: READ_PATH_WARN-е — предупреждение,
+    # READ_PATH_BLOCK-е — отказ. Новые участки файла читаются свободно.
+    cover_key = _read_fingerprint(file_path, 0, 0)[:3]
+    spans = _read_coverage.setdefault(cover_key, [])
+    is_repeat = bool(spans) and _overlap_percent(spans, s, e) >= config.READ_PATH_OVERLAP_PERCENT
+    # Номер чтения этого места, включая первое: 2 = первый повтор (как READ_REPEAT_*).
+    pcount = 1
+    if is_repeat:
+        pcount = max(_read_path_counts.get(cover_key, 0), 1) + 1
+        _read_path_counts[cover_key] = pcount
+        if config.READ_PATH_BLOCK and pcount >= config.READ_PATH_BLOCK:
+            print(f"⛔ read_file: повтор прочитанного места ({pcount}x): {path} {s}-{e}")
+            return (f"⛔ Не читаю: '{path}', строки {s}–{e} уже прочитаны (повтор #{pcount} "
+                    f"со сдвигом границ), файл не менялся. Содержимое этого места уже "
+                    f"получено в этом ходе и лежит в контексте (возможно, свёрнуто пометкой "
+                    f"[микро-компакт]). Это НЕ потеря данных. Переходи к действию "
+                    f"(write_file/edit_file/append_file) или читай участок, который ещё не "
+                    f"прочитан. Повторно этот файл не открою.")
+    spans.append((s, e))
+    _read_coverage[cover_key] = _merge_spans(spans)
+
+    # Защита от «карусели чтения»: тот же файл + тот же диапазон + файл не менялся.
+    fingerprint = _read_fingerprint(file_path, s, e)
+    repeats = _read_repeat_cache.get(fingerprint, 0) + 1
+    _read_repeat_cache[fingerprint] = repeats
+    block_at = config.READ_REPEAT_BLOCK
+    if block_at and repeats >= block_at:
+        print(f"⛔ read_file: повтор неизменённого диапазона ({repeats}x): {path} {s}-{e}")
+        return (f"⛔ Не читаю повторно: '{path}', строки {s}–{e} уже читались "
+                f"{repeats} раз(а), файл с тех пор не менялся. Содержимое этого диапазона "
+                f"уже было получено в этом ходе — оно в контексте (возможно, свёрнуто "
+                f"пометкой [микро-компакт], но данные получены). Действуй по тому, что "
+                f"есть: правь файл (edit_file/append_file) или читай ДРУГОЙ диапазон "
+                f"(read_file с другими start_line/end_line). Тот же вызов результата не даст."
+                + (_repeat_note(repeats, path, s, e) if repeats > block_at else ""))
+
     # Символьный бюджет: защита от файлов с очень длинными строками (минифицированный код)
     budget = config.MAX_READ_CHARS
     parts = []
@@ -216,7 +337,14 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
     header = f"Файл '{path}': всего {total} строк, показано {s}–{shown_to}"
     if shown_to < total:
         header += f". Дальше: read_file(path, start_line={shown_to + 1})"
-    return header + "\n" + "\n".join(parts)
+    result = header + "\n" + "\n".join(parts)
+    if config.READ_PATH_WARN and pcount >= config.READ_PATH_WARN:
+        result += (f"\n⚠️ Это уже прочитанное место файла (повтор #{pcount} со сдвигом "
+                   f"границ). Новых данных вызов не даёт — переходи к действию или читай "
+                   f"непрочитанный участок. Следующий такой повтор будет отклонён.")
+    if config.READ_REPEAT_WARN and repeats >= config.READ_REPEAT_WARN:
+        result += _repeat_note(repeats, path, s, e)
+    return result
 
 @tool
 def write_file(path: str, content: str, overwrite: bool = False):
@@ -249,6 +377,7 @@ def write_file(path: str, content: str, overwrite: bool = False):
         with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(_match_eol(content, eol))
             print(f"📄 Файл записан: {path}")
+        _forget_reads(file_path)
         return f'✅ Файл успешно записан' + _chunk_note(content)
     except Exception as e:
         # Подробная ошибка: модель должна понять, почему файл не создаётся
@@ -330,6 +459,7 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
     except Exception as e:
         return f"❌ Ошибка записи '{path}': {e}"
 
+    _forget_reads(file_path)
     n = count if replace_all else 1
     print(f"✏️ Отредактирован файл: {path}")
     return f"✅ Заменено фрагментов: {n} в '{path}'"
@@ -363,6 +493,7 @@ def append_file(path: str, content: str) -> str:
         with open(file_path, "a", encoding="utf-8", newline="") as f:
             f.write(_match_eol(content, eol))
         total = sum(1 for _ in open(file_path, "r", encoding="utf-8", errors="replace"))
+        _forget_reads(file_path)
         print(f"📄 Append в файл: {path}")
         action = "дописано в" if existed else "создан и записан"
         return f"✅ Файл {action}: '{path}' (теперь ~{total} строк)" + _chunk_note(content)

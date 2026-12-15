@@ -127,6 +127,23 @@ class Config:
     MAX_READ_CHARS = int(os.getenv("MAX_READ_CHARS", "12000"))    # символов за один read_file (защита от длинных строк)
     MAX_LIST_ITEMS = int(os.getenv("MAX_LIST_ITEMS", "200"))      # позиций за один list_dir
     MAX_WRITE_CHUNK = int(os.getenv("MAX_WRITE_CHUNK", "2000"))   # ориентир символов на один write/append
+    # Защита от «карусели чтения»: read_file одного и того же неизменённого файла
+    # с тем же диапазоном. Модель видит в окне свёрнутый вывод и читает заново,
+    # хотя содержимое уже было получено. Начиная с READ_REPEAT_WARN-го повтора
+    # результат дополняется предупреждением, с READ_REPEAT_BLOCK-го — не читается
+    # вовсе (инструмент возвращает отказ с инструкцией). 0 — не ограничивать.
+    READ_REPEAT_WARN = int(os.getenv("READ_REPEAT_WARN", "2"))
+    READ_REPEAT_BLOCK = int(os.getenv("READ_REPEAT_BLOCK", "3"))
+    # Защита от «карусели» со СДВИГОМ диапазона: read_file того же неизменённого
+    # файла, но с другими start_line/end_line (40–77 → 40–78 → 39–78 …). Ключ
+    # повтора здесь — путь + покрытые строки, а не точные границы. Новый диапазон,
+    # который уже прочитан более чем на READ_PATH_OVERLAP_PERCENT %, считается
+    # повтором: с READ_PATH_WARN-го такого чтения — предупреждение, с
+    # READ_PATH_BLOCK-го — отказ. Чтение НОВЫХ участков (порционный обход файла)
+    # не блокируется никогда. 0 — не ограничивать.
+    READ_PATH_WARN = int(os.getenv("READ_PATH_WARN", "2"))
+    READ_PATH_BLOCK = int(os.getenv("READ_PATH_BLOCK", "3"))
+    READ_PATH_OVERLAP_PERCENT = int(os.getenv("READ_PATH_OVERLAP_PERCENT", "90"))
 
     # Запуск команд (run_command)
     SHELL_TIMEOUT = int(os.getenv("SHELL_TIMEOUT", "120"))        # секунд по умолчанию
@@ -291,6 +308,15 @@ class Config:
     
     # Граф
     RECURSION_LIMIT = int(os.getenv("RECURSION_LIMIT", "30"))
+    # Бюджет действий на ход: сколько вызовов инструментов допустимо за один ход.
+    # RECURSION_LIMIT считает шаги графа и при поднятом лимите не мешает модели
+    # делать сотни однотипных вызовов. Достижение бюджета — graceful stop с резюме
+    # (как по RECURSION_LIMIT). 0 — не ограничивать.
+    MAX_ACTIONS_PER_TURN = max(0, int(os.getenv("MAX_ACTIONS_PER_TURN", "80")))
+    # Жёсткий предохранитель поверх MAX_ACTIONS_PER_TURN: даже если бюджет
+    # отключён (0) или задрат в .env, ход всё равно не может длиться бесконечно
+    # (реальный инцидент: 541 вызов инструментов за час). 0 — не ограничивать.
+    ACTIONS_HARD_LIMIT = max(0, int(os.getenv("ACTIONS_HARD_LIMIT", "400")))
 
     # Защита от зацикливания: детектор повторяющихся вызовов инструментов.
     # Если один и тот же вызов (name + ключевые args) повторяется LOOP_THRESHOLD
@@ -299,7 +325,9 @@ class Config:
     # RECURSION_LIMIT остаётся жёстким потолком «на всякий случай».
     LOOP_DETECT = os.getenv("LOOP_DETECT", "true").lower() in ("1", "true", "yes", "on")
     LOOP_THRESHOLD = int(os.getenv("LOOP_THRESHOLD", "3"))
-    LOOP_WINDOW = int(os.getenv("LOOP_WINDOW", "6"))
+    # Окно детектора: 12 (а не 6) — «карусель» из 3–4 разных вызовов, повторяющаяся
+    # по кругу, в окно 6 не попадает вовсе (каждый ключ встречается 1–2 раза).
+    LOOP_WINDOW = int(os.getenv("LOOP_WINDOW", "12"))
     # Спросить модель до остановки: при повторном зацикливании модель получает вопрос
     # (LOOP=YES — застряла / LOOP=NO — осознанно продолжает). YES или нечитаемый
     # ответ — graceful stop; NO — ход продолжается, но не чаще LOOP_MAX_OVERRIDES

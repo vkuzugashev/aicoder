@@ -69,6 +69,59 @@ def test_budget_property(monkeypatch):
     assert cfg._budget() == expected
 
 
+def test_read_char_budget_limited_by_tool_output(monkeypatch):
+    """_read_char_budget = min(MAX_READ_CHARS, потолок вывода − заголовок).
+
+    Регресс на тихий срез: read_file отдавал MAX_READ_CHARS, а ступень
+    _clip_tool_outputs молча резала вывод до потолка — модель считала, что
+    прочитала диапазон целиком.
+    """
+    monkeypatch.delenv("MAX_TOOL_OUTPUT", raising=False)
+    cfg = Config.__new__(Config)
+    cfg.MAX_CONTEXT = 32768            # потолок вывода: 32768*0.05*2.5 = 4096
+    cfg.CHARS_PER_TOKEN = 2.5
+    cfg.MAX_TOKENS = 4096
+    cfg.MAX_READ_CHARS = 20000         # заведомо больше потолка
+    assert cfg._tool_output_limit == 4096
+    assert cfg._read_char_budget == 4096 - 400
+    assert cfg._read_char_budget <= cfg._tool_output_limit
+    # Большое окно: потолок вывода выше MAX_READ_CHARS — действует MAX_READ_CHARS
+    cfg.MAX_CONTEXT = 128000           # потолок вывода: 16000
+    cfg.MAX_READ_CHARS = 12000
+    assert cfg._tool_output_limit == 16000
+    assert cfg._read_char_budget == 12000
+
+
+def test_micro_compact_keeps_last_read_per_path(monkeypatch):
+    """Свежайшее чтение каждого файла компакт не сворачивает, старые — сворачивает."""
+    monkeypatch.setattr(config, "COMPACT_TOOL_OUTPUTS", True)
+    monkeypatch.setenv("COMPACT_KEEP_RECENT", "1")   # в цели попадают old-a и old-b
+    monkeypatch.setenv("COMPACT_MIN_CHARS", "100")
+
+    big = "код " * 800                     # заведомо больше порога «раздутого»
+    messages = [
+        HumanMessage(content="задача"),
+        *_read_pair("old-a", "src/a.py", f"старое чтение a\n{big}"),
+        *_read_pair("old-b", "src/b.py", f"старое чтение b\n{big}"),
+        *_read_pair("new-a", "src/a.py", f"свежее чтение a\n{big}"),
+    ]
+    out, compacted = ctx._micro_compact(messages)
+    by_id = {m.tool_call_id: m for m in out if isinstance(m, ToolMessage)}
+    assert compacted >= 1, "старые чтения должны сворачиваться"
+    assert by_id["new-a"].content.startswith("свежее чтение a"), "свежее чтение a не трогаем"
+    assert by_id["old-b"].content.startswith("старое чтение b"), "единственное чтение b не трогаем"
+    assert by_id["old-a"].content.startswith(ctx.COMPACT_TAG), "устаревшее чтение a — свёрнуто"
+
+
+def _read_pair(call_id: str, path: str, text: str) -> list:
+    """AIMessage с read_file + ToolMessage с выводом."""
+    ai = AIMessage(content="", tool_calls=[{
+        "id": call_id, "name": "read_file", "args": {"path": path}, "type": "tool_call",
+    }])
+    tool = ToolMessage(content=text, tool_call_id=call_id, name="read_file")
+    return [ai, tool]
+
+
 def _tool_pair(call_id: str, text: str) -> list:
     """AIMessage с tool_calls + ToolMessage с результатом: валидная пара."""
     ai = AIMessage(content="", tool_calls=[{

@@ -144,14 +144,16 @@ def get_system_prompt():
     if config.RAG_ENABLED:
         values["CONTEXT_HINT"] = (
             "Контекст ищи через search_codebase(query), затем читай нужные файлы. "
-            "Большие файлы читай порциями: read_file(path, start_line, end_line)."
+            "read_file(path) без границ отдаёт файл целиком, если он не больше 400 строк; "
+            "дроби только большие файлы: read_file(path, start_line, end_line)."
         )
         values["MEMORY_HINT"] = ("Помни предыдущие просьбы пользователя; при необходимости "
                                  "используй search_memory(query).")
     else:
         values["CONTEXT_HINT"] = (
             "Контекст ищи через list_dir и read_file, по содержимому — команды поиска "
-            "(findstr/grep). Большие файлы читай порциями: read_file(path, start_line, end_line)."
+            "(findstr/grep). read_file(path) без границ отдаёт файл целиком, если он не "
+            "больше 400 строк; дроби только большие файлы: read_file(path, start_line, end_line)."
         )
         values["MEMORY_HINT"] = (
             f"Памяти диалога нет: опорные факты и решения записывай в "

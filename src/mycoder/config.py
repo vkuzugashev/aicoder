@@ -123,7 +123,10 @@ class Config:
     RETRY_MAX_DELAY = max(1.0, float(os.getenv("RETRY_MAX_DELAY", "60.0")))    # потолок задержки, сек
 
     # Лимиты инструментов работы с файлами (учёт малого лимита ответа модели)
-    MAX_READ_LINES = int(os.getenv("MAX_READ_LINES", "200"))      # строк за один read_file по умолчанию
+    # Строк за один read_file по умолчанию. Файл, который целиком влезает в этот
+    # лимит (и в символьный бюджет, см. _read_char_budget), отдаётся ОДНИМ вызовом:
+    # меньше повторных чтений «хвоста» файла, в контексте сразу весь нужный текст.
+    MAX_READ_LINES = int(os.getenv("MAX_READ_LINES", "400"))
     MAX_READ_CHARS = int(os.getenv("MAX_READ_CHARS", "12000"))    # символов за один read_file (защита от длинных строк)
     MAX_LIST_ITEMS = int(os.getenv("MAX_LIST_ITEMS", "200"))      # позиций за один list_dir
     MAX_WRITE_CHUNK = int(os.getenv("MAX_WRITE_CHUNK", "2000"))   # ориентир символов на один write/append
@@ -150,7 +153,7 @@ class Config:
     MAX_CMD_OUTPUT = int(os.getenv("MAX_CMD_OUTPUT", "4000"))     # символов вывода, выше — обрезать
     ALLOW_SHELL = os.getenv("ALLOW_SHELL", "true").lower() in ("1", "true", "yes", "on")
     # На сколько секунд дробится ожидание команды: поток освобождается чаще, поэтому
-    # прерывание/таймаут срабатывают почти сразу и печатается «⏳ выполняется Ns».
+    # прерывание/таймаут срабатывают почти сразу и обновляется строка «⏳ выполняется Ns».
     CMD_PROGRESS_INTERVAL = max(1, int(os.getenv("CMD_PROGRESS_INTERVAL", "10")))
     
     # Контекст: реальное окно модели (дефолт консервативный, уточняется из ответа API)
@@ -214,6 +217,18 @@ class Config:
     def _tool_output_limit(self) -> int:
         """Потолок одного вывода: 5% окна, минимум 4000 симв."""
         return self._env("MAX_TOOL_OUTPUT", max(4000, int(self.MAX_CONTEXT * 0.05 * self.CHARS_PER_TOKEN)))
+
+    @property
+    def _read_char_budget(self) -> int:
+        """Символьный бюджет одного read_file: не больше потолка одного вывода.
+
+        MAX_READ_CHARS задаёт «сколько отдаём», _tool_output_limit — «сколько всего
+        может лежать в окне от одного вывода». Если первое больше второго, ступень
+        _clip_tool_outputs (utils/context.py) молча срезает результат: модель думает,
+        что прочитала диапазон целиком, а в окне только его начало. Поэтому бюджет
+        чтения ограничиваем потолком вывода с запасом на заголовок.
+        """
+        return max(2000, min(self.MAX_READ_CHARS, self._tool_output_limit - 400))
 
     @property
     def _compact_min_chars(self) -> int:

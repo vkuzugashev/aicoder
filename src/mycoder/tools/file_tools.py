@@ -28,6 +28,18 @@ _read_repeat_cache: dict = {}
 # (READ_PATH_OVERLAP_PERCENT): порционное чтение новых участков не блокируется.
 _read_coverage: dict = {}
 _read_path_counts: dict = {}
+# Предупреждение о рассинхроне MAX_READ_CHARS и потолка вывода печатаем один раз
+_warned_read_budget = False
+
+
+def _warn_read_budget(requested: int, effective: int) -> None:
+    """Однократное предупреждение: MAX_READ_CHARS больше потолка одного вывода."""
+    global _warned_read_budget
+    if _warned_read_budget:
+        return
+    _warned_read_budget = True
+    print(f"⚠️ MAX_READ_CHARS={requested} больше потолка одного вывода ({effective} симв.): "
+          f"read_file отдаёт не больше {effective} симв. — иначе результат молча срезался бы.")
 
 
 def reset_read_cache() -> None:
@@ -241,7 +253,9 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
     """
     Читает текстовый файл целиком или диапазон строк.
     start_line/end_line — номера строк, 1-based, включительно; 0 = без границы.
-    Если границы не заданы — читается не более MAX_READ_LINES строк с начала.
+    Без границ файл отдаётся ЦЕЛИКОМ, если он не больше MAX_READ_LINES строк и
+    влезает в символьный бюджет (config._read_char_budget); иначе — первые
+    MAX_READ_LINES строк с подсказкой, с какой строки продолжать.
     Возвращает строки с номерами и подсказку, как читать дальше.
     Кодировка определяется автоматически (utf-8, затем запасные).
     """
@@ -271,8 +285,24 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
         return f"Файл '{path}' пуст (0 строк)"
 
     s = start_line if start_line and start_line > 0 else 1
+    # Бюджет одного чтения ограничен потолком одного вывода: иначе результат
+    # молча срежет _clip_tool_outputs, и модель примет огрызок за весь диапазон.
+    budget = config._read_char_budget
+    if config.MAX_READ_CHARS > budget:
+        _warn_read_budget(config.MAX_READ_CHARS, budget)
+
+    # Быстрый путь «файл целиком»: без явных границ и при влезающем размере
+    # (в строки и символы) отдаём весь файл одним вызовом — это и есть ответ на
+    # «модель читает большой файл по частям, хотя он помещается в окно».
+    # Накладные расходы («N: » перед каждой строкой и заголовок) вычитаем из бюджета.
+    overhead = 7 * total + 300
+    whole_file = (not end_line or end_line <= 0) and total <= config.MAX_READ_LINES
+    whole_file = whole_file and len(text) + overhead <= budget
+
     if end_line and end_line > 0:
         e = min(end_line, total)
+    elif whole_file:
+        e = total
     else:
         e = min(s + config.MAX_READ_LINES - 1, total)
 
@@ -318,8 +348,8 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
                 f"(read_file с другими start_line/end_line). Тот же вызов результата не даст."
                 + (_repeat_note(repeats, path, s, e) if repeats > block_at else ""))
 
-    # Символьный бюджет: защита от файлов с очень длинными строками (минифицированный код)
-    budget = config.MAX_READ_CHARS
+    # Символьный бюджет: защита от файлов с очень длинными строками (минифицированный код).
+    # budget посчитан выше (config._read_char_budget) — не больше потолка одного вывода.
     parts = []
     used = 0
     shown_to = s - 1
@@ -334,9 +364,15 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
         used += len(row) + 1
         shown_to = i
 
-    header = f"Файл '{path}': всего {total} строк, показано {s}–{shown_to}"
-    if shown_to < total:
-        header += f". Дальше: read_file(path, start_line={shown_to + 1})"
+    if shown_to >= total:
+        header = f"Файл '{path}': {total} строк (файл целиком, {len(text)} симв.)"
+        if s > 1:
+            header = f"Файл '{path}': всего {total} строк, показано {s}–{shown_to} (до конца файла)"
+    else:
+        rest = len("\n".join(lines[shown_to:]))
+        header = (f"Файл '{path}': всего {total} строк, показано {s}–{shown_to}. "
+                  f"Осталось {total - shown_to} строк (~{rest} симв.) — "
+                  f"Дальше: read_file(path, start_line={shown_to + 1})")
     result = header + "\n" + "\n".join(parts)
     if config.READ_PATH_WARN and pcount >= config.READ_PATH_WARN:
         result += (f"\n⚠️ Это уже прочитанное место файла (повтор #{pcount} со сдвигом "

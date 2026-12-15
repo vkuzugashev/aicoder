@@ -7,7 +7,9 @@
 
 1. ожидание дробится на короткие сегменты (`CMD_PROGRESS_INTERVAL`), поэтому поток
    освобождается часто, `kill_all()` срабатывает почти мгновенно, а повторный вызов
-   `Popen.communicate()` допустим (CPython сохраняет накопленный вывод);
+   `Popen.communicate()` допустим (CPython сохраняет накопленный вывод); заодно это даёт
+   видимый прогресс — строка «⏳ выполняется Ns» перерисовывается на месте, а не плодит
+   по строке на каждые N секунд;
 2. процессы регистрируются в общем реестре и убиваются ДЕРЕВОМ: `taskkill /F /T` на
    Windows, группа процессов на POSIX — иначе после `cmd.exe` остаётся живой потомок;
 3. дети получают собственную группу процессов, чтобы Ctrl+C консоли не убивал их
@@ -26,7 +28,7 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 from ..config import config
-from ..utils.streams import say
+from ..utils.streams import end_progress, say_progress
 
 _LOCK = threading.Lock()
 # pid -> запись реестра (_Entry)
@@ -153,8 +155,9 @@ def run_shell(command, *, cwd: Optional[str] = None, timeout: Optional[float] = 
     Запуск команды с управляемым ожиданием: сегментами по CMD_PROGRESS_INTERVAL,
     с регистрацией в реестре — значит, процесс можно убить в любой момент.
 
-    progress=True печатает «⏳ выполняется Ns» каждые CMD_PROGRESS_INTERVAL секунд:
-    молчаливое ожидание длинной команды и выглядит как зависание.
+    progress=True обновляет одну строку «⏳ выполняется Ns» каждые CMD_PROGRESS_INTERVAL
+    секунд (перерисовка на месте, а не новая строка на каждый шаг): молчаливое ожидание
+    длинной команды выглядит как зависание.
     env — окружение процесса (sandbox.child_env уводит кэш и temp в служебную папку);
     None = наследовать окружение агента.
     """
@@ -209,9 +212,12 @@ def run_shell(command, *, cwd: Optional[str] = None, timeout: Optional[float] = 
                     elapsed = int(time.monotonic() - started)
                     if elapsed >= last_note + step:
                         last_note = elapsed
-                        say(f"   ⏳ выполняется {elapsed}s (лимит {int(t)}s) — "
-                            f"Ctrl+Break прервёт ход: {label}")
+                        say_progress(f"   ⏳ выполняется {elapsed}s (лимит {int(t)}s) — "
+                                     f"Ctrl+Break прервёт ход: {label}")
 
+        # Строка прогресса открыта без перевода строки — закрываем, иначе «✔ exit 0»
+        # и прочие служебные строки приклеятся к ней.
+        end_progress()
         killed = False
         if proc.poll() is None and (timed_out or entry.killed):
             _kill_tree(entry)

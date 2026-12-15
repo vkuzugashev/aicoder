@@ -1031,3 +1031,53 @@ def test_read_file_edit_resets_path_coverage(tmp_path, monkeypatch):
         ft.reset_read_cache()
         sandbox.reset_cache()
 
+# ===== read_file: файл целиком одним вызовом и бюджет чтения =====
+
+def _read_whole(tmp_path, monkeypatch, name, lines, max_lines=None, max_chars=None):
+    """Пишет файл и читает его без границ; возвращает результат read_file."""
+    from mycoder.tools import file_tools as ft
+    from mycoder.utils import sandbox
+
+    (tmp_path / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(config, "WORK_DIR", tmp_path)
+    if max_lines is not None:
+        monkeypatch.setattr(config, "MAX_READ_LINES", max_lines)
+    if max_chars is not None:
+        monkeypatch.setattr(config, "MAX_READ_CHARS", max_chars)
+    ft.WORK_DIR = tmp_path
+    sandbox.reset_cache()
+    ft.reset_read_cache()
+    try:
+        return ft.read_file.func(str(tmp_path / name))
+    finally:
+        ft.reset_read_cache()
+        sandbox.reset_cache()
+
+
+def test_read_file_returns_small_file_whole(tmp_path, monkeypatch):
+    """Файл до MAX_READ_LINES строк отдаётся целиком: один вызов, без «Дальше»."""
+    lines = [f"line {i}" for i in range(1, 121)]
+    res = _read_whole(tmp_path, monkeypatch, "small.txt", lines)
+    assert "файл целиком" in res, "заголовок должен сообщать, что файл прочитан полностью"
+    assert "Дальше:" not in res, "для целого файла подсказки о продолжении быть не должно"
+    assert "line 120" in res and "line 1" in res
+
+
+def test_read_file_default_chunk_uses_max_read_lines(tmp_path, monkeypatch):
+    """Файл больше лимита читается порцией ровно MAX_READ_LINES строк с подсказкой."""
+    lines = [f"line {i}" for i in range(1, 1001)]
+    res = _read_whole(tmp_path, monkeypatch, "big1000.txt", lines, max_lines=400)
+    assert "показано 1–400" in res
+    assert "start_line=401" in res, "должна быть подсказка, с какой строки продолжать"
+    assert "файл целиком" not in res
+
+
+def test_read_file_budget_below_output_limit(tmp_path, monkeypatch):
+    """Бюджет чтения не превышает потолок одного вывода: вывод не срезается молча."""
+    lines = [f"line {i} " + "x" * 40 for i in range(1, 501)]
+    res = _read_whole(tmp_path, monkeypatch, "wide.txt", lines,
+                      max_lines=400, max_chars=20000)
+    assert config._read_char_budget <= config._tool_output_limit
+    assert len(res) <= config._tool_output_limit, "read_file не должен превышать потолок вывода"
+    assert "…[вывод обрезан" not in res, "тихого среза ступенью _clip_tool_outputs быть не должно"
+

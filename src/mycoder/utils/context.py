@@ -128,6 +128,38 @@ def _reference(name: str, args: dict, msg: Any = None) -> str:
     return f"{name}()"
 
 
+# Сколько последних выводов read_file (по путям) не сворачивать микро-компактом:
+# модель ещё работает с этими файлами, и свёрнутое чтение она перечитывает заново.
+READ_KEEP_PATHS = 2
+
+
+def _last_read_ids(messages: Sequence[BaseMessage],
+                   max_paths: int = READ_KEEP_PATHS) -> set:
+    """tool_call_id последних read_file по каждому пути: их выводы компакт не трогает.
+
+    Тела аргументов записи защищены _last_payload_calls, а выводы ЧТЕНИЯ — нет:
+    свежайшее чтение активного файла уезжало в свёртку вместе со старыми, и модель
+    перечитывала только что полученное (источник «повторных чтений»). Ограничиваем
+    список последними READ_KEEP_PATHS путями, чтобы компакт продолжал экономить.
+    """
+    last: Dict[str, str] = {}
+    for msg in messages:
+        for tc in getattr(msg, "tool_calls", None) or []:
+            if not isinstance(tc, dict):
+                continue
+            if str(tc.get("name", "")).strip().lower() != "read_file":
+                continue
+            args = tc.get("args")
+            if not isinstance(args, dict):
+                continue
+            path = str(args.get("path") or "")
+            tid = tc.get("id")
+            if path and tid:
+                last[path] = tid      # идём слева направо — остаётся последний вызов
+    recent = list(last.items())[-max(0, max_paths):] if max_paths else []
+    return {tid for _, tid in recent}
+
+
 def _excerpt(text: str, budget: int) -> str:
     """Несколько начальных и несколько конечных строк: начало кода, конец лога."""
     lines = [ln[:400] for ln in text.splitlines()]
@@ -155,6 +187,8 @@ def _micro_compact(messages: List[BaseMessage], budget: int = 0) -> Tuple[List[B
     и 3–5 строками сути. Меняется только content у ToolMessage — постановка
     (HumanMessage), ходы модели (AIMessage) и пары tool_calls/результат целы.
     Идемпотентна: уже свёрнутый вывод пропускается.
+    Свежайшее чтение каждого файла (до READ_KEEP_PATHS путей) не трогается:
+    активный файл модель продолжает править, а свёрнутое чтение перечитывает.
     Пороги (что считать раздутым, сколько свежих не трогать, потолок замены)
     расчётные от размера окна — см. свойства config._compact_*.
     """
@@ -163,12 +197,15 @@ def _micro_compact(messages: List[BaseMessage], budget: int = 0) -> Tuple[List[B
     keep = max(0, config._compact_keep_recent)
     floor = max(0, config._compact_min_chars)
     index = _call_index(messages)
+    live_reads = _last_read_ids(messages)
     positions = [i for i, m in enumerate(messages) if isinstance(m, ToolMessage)]
     targets = positions[:-keep] if keep else positions
     out = list(messages)
     compacted = 0
     for i in targets:
         msg = out[i]
+        if msg.tool_call_id in live_reads:
+            continue
         text = msg.content if isinstance(msg.content, str) else str(msg.content)
         if len(text) <= floor or text.startswith(COMPACT_TAG):
             continue

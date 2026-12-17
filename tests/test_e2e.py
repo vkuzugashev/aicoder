@@ -4,7 +4,9 @@ E2E-тесты на mock-моделях: проверяем полный цик�
 Запуск:  py -m pytest tests/test_e2e.py -v -s
 """
 import sys
+import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -108,4 +110,104 @@ def test_e2e_transcript_disabled_by_default(monkeypatch):
     result = _run_call_model(state)
 
     assert result["messages"][0].content == "Готово."
+
+
+# ===== Переподключение MCP без перезапуска (команда `mcp retry`) =====
+
+def test_refresh_mcp_tools_does_not_accumulate(monkeypatch):
+    """
+    Набор собирается от BASE_TOOLS: два прогона подряд не удваивают инструменты.
+
+    Без этого повторный `mcp retry` раздувал бы схемы в каждом запросе модели.
+    """
+    from langchain_core.tools import tool
+
+    @tool
+    def mcp_fake_t1(query: str) -> str:
+        """Тестовый MCP-инструмент."""
+        return query
+
+    fake_mcp = [mcp_fake_t1]
+    monkeypatch.setattr(agent_mod, "load_mcp_tools", lambda: list(fake_mcp))
+    monkeypatch.setattr(config, "MCP_ENABLED", True)
+    monkeypatch.setattr(agent_mod, "get_status", lambda: {"servers": []}, raising=False)
+
+    base_len = len(agent_mod.BASE_TOOLS)
+
+    agent_mod.refresh_mcp_tools()
+    first = len(agent_mod.tools)
+    agent_mod.refresh_mcp_tools()
+
+    assert first == base_len + 1
+    assert len(agent_mod.tools) == first
+
+
+def test_refresh_mcp_tools_keeps_base_when_disabled(monkeypatch):
+    """MCP выключен — набор равен BASE_TOOLS, отчёт это сообщает."""
+    monkeypatch.setattr(config, "MCP_ENABLED", False)
+
+    report = agent_mod.refresh_mcp_tools()
+
+    assert len(agent_mod.tools) == len(agent_mod.BASE_TOOLS)
+    assert "MCP выключен" in report
+
+
+def test_reconnect_mcp_rebuilds_graph_and_keeps_thread(monkeypatch):
+    """
+    reconnect_mcp пересобирает граф и заново привязывает чекпоинтер, но не трогает
+    тред: история диалога должна сохраниться.
+    """
+    built = {}
+
+    def _fake_build():
+        built["n"] = built.get("n", 0) + 1
+        return SimpleNamespace(checkpointer=None)
+
+    monkeypatch.setattr(agent_mod, "build_graph", _fake_build)
+    monkeypatch.setattr(agent_mod, "refresh_mcp_tools", lambda: "отчёт")
+
+    fake_agent = agent_mod.ModernAgent.__new__(agent_mod.ModernAgent)
+    fake_agent.graph = None
+    fake_agent.checkpointer = "CHECKPOINTER"
+    fake_agent.thread_id = "main"
+
+    report = asyncio.run(fake_agent.reconnect_mcp())
+
+    assert report == "отчёт"
+    assert built["n"] == 1
+    assert fake_agent.graph.checkpointer == "CHECKPOINTER"
+    assert fake_agent.thread_id == "main"
+
+
+def test_user_interrupted_reads_controller_flags():
+    """
+    probe отмены читает флаги interrupt через globals().
+
+    На импорте агента `interrupt` ещё не создан, поэтому прямая ссылка в замыкании
+    давала NameError и MCP помечался недоступным. Функция обязана работать и до
+    создания контроллера, и после.
+    """
+    class _Ctrl:
+        break_requested = False
+        quit_requested = False
+
+    original = agent_mod.__dict__.get("interrupt")
+    ctrl = _Ctrl()
+    try:
+        agent_mod.__dict__["interrupt"] = ctrl
+        assert agent_mod._user_interrupted() is False
+        ctrl.break_requested = True
+        assert agent_mod._user_interrupted() is True
+        ctrl.break_requested = False
+        ctrl.quit_requested = True
+        assert agent_mod._user_interrupted() is True
+        # Контроллера ещё нет (импорт модуля) — не падаем и считаем «не прервано»
+        agent_mod.__dict__["interrupt"] = None
+        assert agent_mod._user_interrupted() is False
+    finally:
+        if original is None:
+            agent_mod.__dict__.pop("interrupt", None)
+        else:
+            agent_mod.__dict__["interrupt"] = original
+
     # TRANSCRIPT_ENABLED=false — файл не создаётся (проверяется в отдельном тесте)

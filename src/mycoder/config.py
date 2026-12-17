@@ -306,6 +306,9 @@ class Config:
     # Пустой MCP_N_NAME (или пропуск номера) завершает список. По умолчанию выключено.
     MCP_ENABLED = os.getenv("MCP_ENABLED", "false").lower() in ("1", "true", "yes", "on")
     MCP_TIMEOUT = max(1, int(os.getenv("MCP_TIMEOUT", "60")))
+    # Пауза перед единственным автоматическим повтором вызова MCP-инструмента
+    # после транспортной ошибки (обрыв/таймаут/рестарт сервера), сек.
+    MCP_RETRY_DELAY = max(0.0, float(os.getenv("MCP_RETRY_DELAY", "1.0")))
     MCP_SERVERS = _parse_mcp_servers()
     
     # Кодировки: сначала utf-8, затем эти (через запятую)

@@ -252,6 +252,61 @@ class RAGStore:
         except Exception as e:
             print(f"[WARNING] Не удалось очистить коллекцию кода: {e}")
 
+    # ===== ПОЛНАЯ ОЧИСТКА (команда CLI reset) =====
+
+    def _clear_unopened(self, name: str) -> int:
+        """
+        Очистка коллекции, которую этот процесс ещё не открывал.
+
+        Если _init_stores() не вызывалась, Chroma в процессе не поднималась и файлы
+        никто не держит — каталог можно просто удалить (на Windows это единственный
+        способ: открытую базу удалить нельзя). Следующая инициализация создаст его
+        заново пустым.
+        Возвращает -1, если каталог удалён (число записей неизвестно), иначе 0.
+        """
+        from ..utils.reset import remove_tree
+        target = config.CHROMA_DIR / name
+        if not target.exists():
+            return 0
+        return -1 if remove_tree(target) else 0
+
+    def clear_code(self) -> int:
+        """
+        Полностью очищает индекс кода.
+
+        Открытая Chroma — reset_collection (удаляет и пересоздаёт коллекцию через API,
+        каталог трогать нельзя: база занята процессом). Неоткрытая — удаление каталога.
+        Возвращает число удалённых чанков (-1, если каталог удалён целиком).
+        """
+        if not self._initialized:
+            return self._clear_unopened("code")
+        try:
+            count = self.code_store._collection.count()
+            self.code_store.reset_collection()
+            return int(count)
+        except Exception as e:
+            print(f"[WARNING] Не удалось очистить индекс кода: {e}")
+            return 0
+
+    def clear_memory(self) -> int:
+        """
+        Полностью очищает RAG-память диалога.
+
+        Кэш _memory_ids (дедупликация в процессе) тоже сбрасывается: иначе после
+        очистки он считал бы старые записи уже сохранёнными и новые не добавлялись бы.
+        Возвращает число удалённых записей (-1, если каталог удалён целиком).
+        """
+        self._memory_ids.clear()
+        if not self._initialized:
+            return self._clear_unopened("memory")
+        try:
+            count = self.memory_store._collection.count()
+            self.memory_store.reset_collection()
+            return int(count)
+        except Exception as e:
+            print(f"[WARNING] Не удалось очистить память диалога: {e}")
+            return 0
+
     @staticmethod
     def _normalize_extensions(extensions) -> Optional[set]:
         """None - любые файлы (пусто или '.*'), иначе множество вида {'.py', '.js'}"""
@@ -473,6 +528,12 @@ class _NoRAG:
 
     def index_directory(self, directory, files_extensions=None, force: bool = False) -> None:
         print("[RAG] Отключён (RAG_ENABLED=false), индексация пропущена")
+
+    def clear_code(self) -> int:
+        return 0
+
+    def clear_memory(self) -> int:
+        return 0
 
     def get_stats(self) -> dict:
         return {"code_docs": 0, "memory_docs": 0}

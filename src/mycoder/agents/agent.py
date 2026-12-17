@@ -10,6 +10,7 @@ import time
 import json
 import signal
 import threading
+from pathlib import Path
 from collections import deque
 from typing import Annotated, List, TypedDict, Optional
 from datetime import datetime
@@ -40,6 +41,8 @@ from ..utils import context as ctx
 from ..utils import loops as loopdet
 from ..utils import sandbox
 from ..utils.streams import ensure_utf8_streams, say
+# Разбор команды reset — модуль только про файлы/БД, агент не импортирует (нет цикла).
+from ..utils.reset import parse_reset_command as reset_parse
 
 # Вывод содержит псевдографику и эмодзи: без UTF-8 print() бросает UnicodeEncodeError,
 # а ход ради служебной строки прерывать нельзя. cli.py делает то же самое, но агент
@@ -49,7 +52,7 @@ ensure_utf8_streams()
 from ..tools.file_tools import (
     list_dir, read_file, write_file, create_dir,
     file_exists, dir_exists, delete_dir, delete_file, pwd,
-    edit_file, append_file
+    edit_file, append_file, reset_read_cache
 )
 from ..tools.build_tools import npm_install, npm_build, run_command
 from ..tools import processes
@@ -58,7 +61,8 @@ from ..tools.state_tools import (
     update_state_section, set_item_status, start_item, complete_plan_step, close_item,
 )
 from ..tools.context_tools import drop_context
-from ..tools.mcp_tools import load_mcp_tools
+from ..tools.repo_map_tools import repo_map
+from ..tools.mcp_tools import load_mcp_tools, set_cancel_probe
 from ..utils.project_state import ProjectState, load_plan, plan_to_context_block
 
 import logging
@@ -99,7 +103,9 @@ def search_codebase(query: str) -> str:
     return rag.search_code(query)
 
 # ===== ВСЕ ИНСТРУМЕНТЫ =====
-tools = [
+# BASE_TOOLS — локальный набор без MCP. Хранится отдельно, чтобы переподключение MCP
+# (команда `mcp retry`) собирало набор заново от базы, а не накапливало инструменты.
+BASE_TOOLS = [
     # Файлы
     list_dir, read_file, write_file, edit_file, append_file, create_dir,
     file_exists, dir_exists, delete_dir, delete_file,
@@ -116,17 +122,50 @@ tools = [
 if config.RAG_ENABLED:
     # Семантический поиск и память по диалогу — только по явномму включению:
     # их схемы уходят в каждый запрос модели, а хранилище тянет Chroma и эмбеддинги.
-    tools += [search_memory, get_decisions, search_codebase]
+    BASE_TOOLS += [search_memory, get_decisions, search_codebase]
+
+if config.REPO_MAP_ENABLED:
+    # Карта репозитория — не завязана на RAG: это альтернативная навигация
+    # (структура/символы/вызовы) на tree-sitter, без Chroma и эмбеддингов.
+    BASE_TOOLS += [repo_map]
 
 if config.MODEL_CONTEXT_CONTROL:
     # Модель сама управляет контекстом: явно удаляет выводы, которые уже использовала.
-    tools += [drop_context]
+    BASE_TOOLS += [drop_context]
+
+tools = list(BASE_TOOLS)
+
+def _user_interrupted() -> bool:
+    """
+    Признак пользовательской отмены для mcp_tools: флаги Ctrl+Break / Ctrl+C.
+
+    Читается через globals(), а не замыканием: `interrupt` создаётся НИЖЕ по модулю
+    (после классов), а проба вызывается уже во время загрузки MCP-инструментов на
+    импорте — прямой захват имени дал бы NameError и «MCP не подключён».
+    """
+    ctrl = globals().get("interrupt")
+    return bool(ctrl is not None and (ctrl.break_requested or ctrl.quit_requested))
+
 
 if config.MCP_ENABLED:
     # Внешние MCP-серверы (Jira, Confluence, GitLab и т.п.): агент подключается к ним
     # по URL и получает их инструменты (mcp_<server>_<tool>). Ошибка подключения к
     # одному серверу не роняет остальные — печатает предупреждение и пропускает.
+    #
+    # Признак пользовательской отмены отдаём в mcp_tools ДО загрузки: anyio доставляет
+    # отмену реальным task.cancel(), поэтому по флагу задачи настоящую отмену от шума
+    # при обрыве соединения не отличить.
+    set_cancel_probe(_user_interrupted)
     tools += load_mcp_tools()
+
+
+def _repo_map_available() -> bool:
+    """Установлен ли пакет грамматик для карты кода (независимо от флага)."""
+    try:
+        import tree_sitter_language_pack  # noqa: F401
+        return True
+    except Exception:
+        return False
 
 
 def get_system_prompt():
@@ -158,6 +197,28 @@ def get_system_prompt():
         values["MEMORY_HINT"] = (
             f"Памяти диалога нет: опорные факты и решения записывай в "
             f"{config.PROJECT_STATE_FILE} через update_state_section."
+        )
+    # Карта репозитория: при включённом RAG это второй, «структурный» канал поиска
+    # (RAG — что написано, карта — где объявлено и кто вызывает); без RAG — основной.
+    if config.REPO_MAP_ENABLED:
+        if config.RAG_ENABLED:
+            values["CONTEXT_HINT"] += (
+                " Где объявлено и кто вызывает — repo_map(query), где написан смысл — "
+                "search_codebase(query)."
+            )
+        else:
+            values["CONTEXT_HINT"] = (
+                "Структуру проекта и место объявления ищи через repo_map(path, query) — "
+                "это карта классов/функций с сигнатурами и вызовами; затем читай файлы "
+                "read_file. read_file(path) без границ отдаёт файл целиком, если он не "
+                "больше 400 строк; дроби только большие файлы: read_file(path, start_line, end_line)."
+            )
+    elif _repo_map_available():
+        # Карта есть в установленном пакете, но выключена флагом. Без этой строки
+        # модель на вопрос «есть ли RepoMap?» отвечает «нет», хотя дело в настройке.
+        values["CONTEXT_HINT"] += (
+            f" Инструмент карты кода (repo_map) есть, но выключен: включи "
+            f"REPO_MAP_ENABLED=true в {config.DATA_DIR / '.env'} и перезапусти агент."
         )
     # Границы доступа: модели нужно знать не «старайся не выходить», а что именно
     # закрыто и как это легально расширить — иначе она ищет обход через run_command.
@@ -205,6 +266,19 @@ def _build_system_context() -> str:
         blocks.append("=== СОСТОЯНИЕ ПРОЕКТА ОТСУТСТВУЕТ ===\n"
                       "При первой возможности вызови init_project_state (цели, структура, дорожная карта).")
 
+    # Уровень 3 (структура кода): карта репозитория. По умолчанию НЕ вставляется —
+    # модель вызывает инструмент repo_map с фильтром, чтобы не съедать окно.
+    # Если REPO_MAP_IN_PROMPT=true, сжатый срез идёт после состояния, до плана,
+    # и, как состояние, не вытесняется (он небольшой — ограничен REPO_MAP_BUDGET).
+    if config.REPO_MAP_ENABLED and config.REPO_MAP_IN_PROMPT:
+        try:
+            from ..utils import repo_map as repomap
+            data = repomap.build(max_files=config.REPO_MAP_MAX_FILES, with_calls=False)
+            blocks.append("=== КАРТА РЕПОЗИТОРИЯ (структура кода) ===\n"
+                          + repomap.render(data, max_chars=config.REPO_MAP_BUDGET))
+        except Exception as exc:
+            blocks.append(f"=== КАРТА РЕПОЗИТОРИЯ: недоступна ({exc}) ===")
+
     # Уровень 2: план текущей задачи — только пока есть активная задача.
     plan_block = plan_to_context_block()
     if plan_block:
@@ -214,15 +288,53 @@ def _build_system_context() -> str:
     return "\n\n".join(blocks)
 
 # ===== МОДЕЛЬ =====
-model = init_chat_model(
-    model=config.MODEL_NAME,
-    base_url=config.MODEL_URL,
-    api_key=config.API_KEY or "not-needed",
-    model_provider='openai',
-    temperature=config.TEMPERATURE,
-    timeout=config.TIMEOUT,
-    max_tokens=config.MAX_TOKENS,
-).bind_tools(tools)
+def _bind_model(tool_list):
+    """
+    Создаёт модель с привязанными инструментами.
+
+    Отдельная функция, потому что набор инструментов может измениться после
+    переподключения MCP (`mcp retry`): _invoke_model читает глобальный model,
+    и его надо пересоздать с новым bind_tools.
+    """
+    return init_chat_model(
+        model=config.MODEL_NAME,
+        base_url=config.MODEL_URL,
+        api_key=config.API_KEY or "not-needed",
+        model_provider='openai',
+        temperature=config.TEMPERATURE,
+        timeout=config.TIMEOUT,
+        max_tokens=config.MAX_TOKENS,
+    ).bind_tools(tool_list)
+
+
+model = _bind_model(tools)
+
+
+def refresh_mcp_tools() -> str:
+    """
+    Переподключает MCP и пересобирает набор инструментов и модель.
+
+    Возвращает отчёт по серверам. Набор всегда собирается от BASE_TOOLS, поэтому
+    повторные вызовы не накапливают инструменты. Граф пересобирает вызывающий код
+    (ModernAgent.reconnect_mcp): ToolNode(tools) фиксирует список на момент сборки.
+    """
+    global tools, model
+    if config.MCP_ENABLED:
+        set_cancel_probe(_user_interrupted)
+        mcp_list = load_mcp_tools()
+    else:
+        mcp_list = []
+    tools = list(BASE_TOOLS) + mcp_list
+    model = _bind_model(tools)
+
+    from ..tools.mcp_tools import get_status
+    status = get_status()
+    lines = [f"в наборе инструментов mcp_*: {len(mcp_list)}"]
+    for srv in status["servers"]:
+        lines.append(f"  {srv['name']}  {srv['url']}  — {srv['status']}")
+    if not config.MCP_ENABLED:
+        lines.insert(0, "MCP выключен (MCP_ENABLED=false)")
+    return "\n".join(lines)
 
 # ===== ThreadPool =====
 executor = ThreadPoolExecutor(max_workers=2)
@@ -323,6 +435,11 @@ def _calibrate_budget(system_tokens: int, real_input: int,
         # сдвиг к 1/ratio
         target = 1.0 / ratio
         BUDGET_FACTOR = BUDGET_FACTOR * 0.5 + target * 0.5
+    # Раньше коэффициент ограничивался сверху 1.0 (min(1.0, BUDGET_FACTOR) при
+    # применении): при завышенной оценке (ratio<1) бюджет можно было только
+    # снижать, но никогда — вернуть обратно, и он хронически сползал к 0.5,
+    # вызывая постоянное вытеснение. Теперь допуск симметричен: [0.5, 1.5],
+    # а физический потолок (MAX_CONTEXT) всё равно держит бюджет в рамках окна.
     BUDGET_FACTOR = max(0.5, min(1.5, BUDGET_FACTOR))
 
 
@@ -427,9 +544,10 @@ async def call_model(state: AgentState) -> dict:
     system_msg = SystemMessage(content=_build_system_context())
     system_tokens = ctx.count_tokens([system_msg])
     # Ёмкость диалога — база порога COMPACT_START_PERCENT (без резерва под ответ
-    # и без BUDGET_FACTOR). Бюджет — жёсткий потолок вытеснения (с ними обоими).
+    # и без BUDGET_FACTOR). Бюджет — жёсткий потолок вытеснения (с ними обоими),
+    # но не выше ёмкости: калибровка не должна выводить запрос за окно модели.
     capacity = ctx.capacity_for(system_tokens)
-    budget = int(ctx.budget_for(system_tokens) * min(1.0, BUDGET_FACTOR))
+    budget = ctx.effective_budget(system_tokens, BUDGET_FACTOR)
     minimal = _compose_window(messages, system_msg, budget, system_tokens, capacity)
 
     logger.info(f"Context: {len(messages)}->{CTX_INFO['kept']} messages, "
@@ -468,7 +586,7 @@ async def call_model(state: AgentState) -> dict:
             if limit and limit < config.MAX_CONTEXT:
                 config.MAX_CONTEXT = limit
                 capacity = ctx.capacity_for(system_tokens)
-                budget = int(ctx.budget_for(system_tokens) * min(1.0, BUDGET_FACTOR))
+                budget = ctx.effective_budget(system_tokens, BUDGET_FACTOR)
             logger.warning(f"Context overflow (factor {factor}): {type(e).__name__}: {str(e)[:200]}")
     if response is None:
         logger.error(f"Model call failed: {type(last_error).__name__}: {last_error}", exc_info=True)
@@ -1013,6 +1131,13 @@ class ModernAgent:
         logger.info(f"Turn started: thread_id={self.thread_id}, user_input={user_input[:100]!r}")
         log = TurnLog(start)
         interrupt.begin_turn()
+        # Кэш повторов read_file живёт «за текущий ход» (см. file_tools._read_coverage):
+        # без сброса на старте хода новый запрос наследует покрытие предыдущего,
+        # и read_file ложно отказывает в чтении («уже прочитано») даже после правок файла.
+        try:
+            reset_read_cache()
+        except Exception:
+            pass
         task = asyncio.create_task(self._stream_turn(user_input, cfg, log))
         reason = await self._watch_turn(task, reader)
 
@@ -1139,7 +1264,10 @@ class ModernAgent:
             return
         try:
             from datetime import datetime
-            transcript_dir = Path(config.MYCODER_DIR) / "transcripts"
+            # config.DATA_DIR = env MYCODER_DIR или <рабочая>/.mycoder (см. config.py);
+            # атрибута config.MYCODER_DIR не существует — прежний Path(config.MYCODER_DIR)
+            # бросал AttributeError, и транскрипты молча не писались никогда.
+            transcript_dir = config.DATA_DIR / "transcripts"
             transcript_dir.mkdir(parents=True, exist_ok=True)
             turn_id = f"{self.thread_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
             transcript_path = transcript_dir / f"{turn_id}.jsonl"
@@ -1358,7 +1486,129 @@ class ModernAgent:
         except Exception:
             pass
 
+    async def reconnect_mcp(self) -> str:
+        """
+        Переподключает MCP и пересобирает граф без потери треда (команда `mcp retry`).
+
+        Набор инструментов фиксируется дважды: в ToolNode при сборке графа и в
+        bind_tools модели. Поэтому после переподключения нужны и новый `model`
+        (его делает refresh_mcp_tools), и новый граф. Чекпоинты и thread_id не
+        трогаются — история диалога сохраняется.
+
+        Вызывать только МЕЖДУ ходами: пересборка графа во время выполнения
+        сломала бы текущий прогон.
+        """
+        from ..tools.mcp_tools import close_sessions
+        try:
+            await close_sessions()
+        except Exception as e:
+            logger.warning(f"MCP reconnect: ошибка закрытия сессий: {type(e).__name__}: {e}")
+        report = refresh_mcp_tools()
+        self.graph = build_graph()
+        self.graph.checkpointer = self.checkpointer
+        logger.info("MCP reconnect: " + report.replace("\n", "; "))
+        return report
+
+    async def _drop_all_threads(self) -> int:
+        """Удаляет историю диалога ВСЕХ тредов (main и item-*) и возвращает число чекпоинтов."""
+        if not self.db:
+            return 0
+        deleted = 0
+        for table in ("writes", "checkpoints"):
+            try:
+                cursor = await self.db.execute(f"DELETE FROM {table}")
+                if table == "checkpoints" and cursor.rowcount and cursor.rowcount > 0:
+                    deleted = cursor.rowcount
+            except Exception:
+                pass
+        try:
+            await self.db.commit()
+        except Exception:
+            pass
+        return deleted
+
+    async def reset_all(self) -> str:
+        """
+        Полная очистка состояния агента (команда CLI `reset`).
+
+        Чистит ВСЕ слои, которые влияют на следующий ход: историю диалога всех
+        тредов, RAG-память и индекс кода, файлы состояния/плана, кэши процесса,
+        логи, транскрипты и кэши песочницы. .env и prompts/ не трогает никогда.
+
+        Возвращает человекочитаемый отчёт: что удалено, что пропущено и почему
+        (пропуск активного лога — норма: его держит открытым FileHandler).
+        """
+        from ..tools import file_tools
+        from ..utils import reset as reset_utils
+
+        report: List[str] = []
+
+        # 1. История диалога. Тред вычисляется от плана, поэтому сносим все:
+        #    иначе после очистки остались бы «висящие» item-* с прежним контекстом.
+        try:
+            removed = await self._drop_all_threads()
+            report.append(f"чекпоинты: удалено {removed} (все треды)")
+        except Exception as e:
+            report.append(f"чекпоинты: ошибка {type(e).__name__}")
+
+        # 2. RAG: память диалога и индекс кода — через API Chroma, если база открыта,
+        #    иначе удалением каталога (процесс его не держит).
+        try:
+            mem = rag.clear_memory()
+            report.append("RAG-память: " + ("каталог удалён" if mem < 0 else f"очищено {mem} записей"))
+        except Exception as e:
+            report.append(f"RAG-память: ошибка {type(e).__name__}")
+        try:
+            code = rag.clear_code()
+            report.append("индекс кода: " + ("каталог удалён" if code < 0 else f"очищено {code} чанков"))
+        except Exception as e:
+            report.append(f"индекс кода: ошибка {type(e).__name__}")
+
+        # 3. Кэши процесса: статистика окна, калибровка бюджета, кэш повторных чтений.
+        CTX_INFO.clear()
+        global BUDGET_FACTOR
+        BUDGET_FACTOR = 1.0
+        try:
+            file_tools.reset_read_cache()
+            report.append("кэши процесса: сброшены")
+        except Exception:
+            report.append("кэши процесса: ошибка")
+
+        # 4. Состояние проекта и план — они подставляются в каждый запрос.
+        try:
+            files = reset_utils.reset_project_state()
+            report.append("состояние/план: удалено " + (", ".join(files) if files else "—"))
+        except Exception as e:
+            report.append(f"состояние/план: ошибка {type(e).__name__}")
+
+        # 5. Логи. Активный файл агента сегодняшней даты занят FileHandler —
+        #    на Windows его не удалить, поэтому пропускаем осознанно.
+        try:
+            live_log = f"agent_{datetime.now():%Y%m%d}.log"
+            gone = reset_utils.clear_dir(config.LOGS_DIR, keep=[live_log])
+            report.append(f"логи: удалено {len(gone)}, активный {live_log} оставлен")
+        except Exception as e:
+            report.append(f"логи: ошибка {type(e).__name__}")
+
+        # 6. Транскрипты ходов.
+        try:
+            gone = reset_utils.clear_dir(reset_utils.transcripts_dir())
+            report.append(f"транскрипты: удалено {len(gone)}")
+        except Exception as e:
+            report.append(f"транскрипты: ошибка {type(e).__name__}")
+
+        # 7. Кэши и tmp дочерних процессов (pip/npm/xdg/home).
+        try:
+            gone = sum(len(reset_utils.clear_dir(d)) for d in reset_utils.sandbox_dirs())
+            report.append(f"песочница: очищено {gone} записей")
+        except Exception as e:
+            report.append(f"песочница: ошибка {type(e).__name__}")
+
+        logger.info("Reset: " + "; ".join(report))
+        return "\n".join("  " + line for line in report)
+
     async def _clean(self):
+
         """Сжимает только окно текущего треда; состояние проекта и план не трогает."""
         try:
             cfg = {"configurable": {"thread_id": self.thread_id}}
@@ -1385,6 +1635,14 @@ class ModernAgent:
         """Сначала снимаем дочерние процессы: иначе сироты переживают выход из сессии."""
         try:
             await asyncio.to_thread(processes.kill_all, "завершение сессии")
+        except Exception:
+            pass
+        # MCP-сессии живут в этом же event loop — закрываем их до его остановки.
+        try:
+            from ..tools.mcp_tools import close_sessions, set_cancel_probe
+            await close_sessions()
+            # Модуль не должен держать ссылку на контроллер прерываний после закрытия.
+            set_cancel_probe(None)
         except Exception:
             pass
         metrics.save()
@@ -1440,7 +1698,9 @@ async def main():
         stats = rag.get_stats()
         print(f"[DOC] Code: {stats['code_docs']} docs | [HIST] History: {stats['memory_docs']} entries")
     print(f"[MODEL] {config.MODEL_NAME}")
-    print(f"[CFG] .env: {_env_summary()} | rag={'on' if config.RAG_ENABLED else 'off'}")
+    print(f"[CFG] .env: {_env_summary()} | rag={'on' if config.RAG_ENABLED else 'off'}"
+          f" | repo_map={'on' if config.REPO_MAP_ENABLED else 'off'}"
+          f" | tools={len(tools)}")
     print(f"[SANDBOX] {sandbox.startup_notice()}")
     broad = sandbox.too_broad()
     if broad and config.SANDBOX_MODE != "off" and not config.ALLOW_BROAD_WORK_DIR:
@@ -1459,7 +1719,7 @@ async def main():
     reader = StdinReader(asyncio.get_running_loop())
     agent.reader = reader
 
-    print("[READY] Commands: exit | stats | reindex | help")
+    print("[READY] Commands: exit | stats | reindex | mcp | reset | help")
     print("        Ctrl+Break — прервать ход: процессы убиты, резюме, возврат в диалог")
     print("        Ctrl+C — выход из сессии")
     print(f"        Если Break не доходит: наберите «{config.INTERRUPT_COMMAND}» и Enter во время хода")
@@ -1498,8 +1758,57 @@ async def main():
                 print("\n[RAG] Переиндексация...")
                 rag.index_directory(config.SOURCE_DIR, config.RAG_FILE_EXTENSIONS, force=True)
             continue
+        elif cmd == "mcp" or cmd.startswith("mcp "):
+            from ..tools import mcp_tools as mcp_mod
+            arg = cmd[3:].strip()
+            if arg in ("retry", "reconnect", "reload"):
+                print("\n[MCP] Переподключение и пересборка графа (тред сохраняется)...")
+                report = await agent.reconnect_mcp()
+                print(report)
+                live = sum(1 for t in tools if str(getattr(t, "name", "")).startswith("mcp_"))
+                print(f"[MCP] Готово, инструментов в наборе: {live}")
+                if live == 0:
+                    print("[MCP] Ни один сервер не подключён — команды `mcp` покажет причину")
+                continue
+            if arg:
+                print("\n[MCP] Неизвестный аргумент. Используйте: mcp | mcp retry")
+                continue
+            status = mcp_mod.get_status()
+            if not status["enabled"]:
+                print("\n[MCP] Выключен (MCP_ENABLED=false в .env) — инструментов mcp_* нет")
+                continue
+            live = sum(1 for t in tools if str(getattr(t, "name", "")).startswith("mcp_"))
+            print(f"\n[MCP] Включён, серверов: {len(status['servers'])} | "
+                  f"инструментов mcp_* в наборе: {live}")
+            for srv in status["servers"]:
+                print(f"      {srv['name']}  {srv['url']}")
+                print(f"        статус: {srv['status']} | сессия: {srv['session']}")
+            if live == 0:
+                print("      Переподключить: mcp retry")
+            continue
+        elif (reset_cmd := reset_parse(user_input))[0]:
+            if not reset_cmd[1]:
+                # Очистка необратима: сначала показываем, что именно пропадёт.
+                print("\n[RESET] Будет удалено:")
+                print("        - история диалога (все треды в checkpoints)")
+                print("        - RAG-память диалога и индекс кода (chroma_db/*)")
+                print("        - PROJECT_STATE.md и active_plan.json")
+                print("        - логи (кроме активного), транскрипты, кэши песочницы")
+                print("        Сохраняются: .env и prompts/")
+                print("        Подтвердить: reset yes")
+                continue
+            print("\n[RESET] Очистка...")
+            report = await agent.reset_all()
+            print(report)
+            print("[RESET] Готово — следующий ход начнётся с чистого контекста")
+            continue
         elif cmd == "help":
-            print("\n[HELP] exit | stats | reindex | help")
+            print("\n[HELP] exit | stats | reindex | mcp | reset | help")
+            print("       mcp — состояние MCP-серверов и число инструментов mcp_* в наборе")
+            print("       mcp retry — переподключить MCP и пересобрать граф (диалог сохраняется)")
+            print("       reset — полная очистка: история диалога, RAG-память и индекс,")
+            print("               PROJECT_STATE.md, план, логи, транскрипты, кэши песочницы.")
+            print("               Требует подтверждения «reset yes»; .env и prompts/ не трогает.")
             print("       Ctrl+Break — прервать ход (резюме и возврат в диалог), Ctrl+C — выход")
             print(f"       Во время хода можно напечатать «{config.INTERRUPT_COMMAND}» + Enter — то же прерывание")
             print(f"       Песочница: {sandbox.startup_notice()}")

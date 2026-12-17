@@ -594,27 +594,40 @@ def _sanitize(window: List[BaseMessage], protected: Any = None) -> List[BaseMess
     - ToolMessage без своего AIMessage с tool_calls;
     - AIMessage с tool_calls, для которых не осталось всех результатов.
     Защищённое сообщение (последний запрос пользователя) не удаляется.
+
+    Удаления каскадируют: если AIMessage с вызовами [A, B] удалён (ответ B
+    вытеснен), его оставшийся ответ ToolMessage(A) становится сиротой; если
+    удалён ToolMessage(B) (его родитель срезан max_count), AIMessage с вызовом
+    B теряет ответ и тоже должен уйти — вместе с остальными своими ответами.
+    Поэтому фильтруем до неподвижной точки, пересчитывая множества после
+    каждого прохода: однопроходная версия оставляла осиротевшие ToolMessage
+    (parents/answered считались до удаления) и API отвечал 400.
     """
-    answered = {tid for m in window if isinstance(m, ToolMessage) for tid in [m.tool_call_id]}
-    parents = set()
-    for m in window:
-        if _has_tool_calls(m):
-            parents.update(_call_ids(m))
+    while True:
+        # Ведущие ToolMessage невалидны всегда: их родитель срезан началом окна.
+        while window and isinstance(window[0], ToolMessage) and window[0] is not protected:
+            window = window[1:]
 
-    out = []
-    for m in window:
-        if m is not protected:
-            if isinstance(m, ToolMessage):
-                if m.tool_call_id not in parents:
-                    continue
-            elif isinstance(m, AIMessage) and _has_tool_calls(m):
-                if not all(tid in answered for tid in _call_ids(m)):
-                    continue
-        out.append(m)
+        answered = {tid for m in window if isinstance(m, ToolMessage) for tid in [m.tool_call_id]}
+        parents = set()
+        for m in window:
+            if _has_tool_calls(m):
+                parents.update(_call_ids(m))
 
-    while out and isinstance(out[0], ToolMessage):
-        out = out[1:]
-    return out
+        out = []
+        for m in window:
+            if m is not protected:
+                if isinstance(m, ToolMessage):
+                    if m.tool_call_id not in parents:
+                        continue
+                elif isinstance(m, AIMessage) and _has_tool_calls(m):
+                    if not all(tid in answered for tid in _call_ids(m)):
+                        continue
+            out.append(m)
+
+        if len(out) == len(window):
+            return out
+        window = out
 
 
 def fit_window(messages: Sequence[BaseMessage], budget: int,
@@ -766,6 +779,22 @@ def capacity_for(system_tokens: int, max_context: Optional[int] = None) -> int:
     """
     limit = config.MAX_CONTEXT if max_context is None else max_context
     return max(512, limit - system_tokens - config._ctx_safety)
+
+
+def effective_budget(system_tokens: int, factor: float = 1.0,
+                     max_context: Optional[int] = None) -> int:
+    """Бюджет вытеснения с поправкой калибровки, но не выше ёмкости диалога.
+
+    factor (BUDGET_FACTOR) симметричен: >1 поднимает бюджет при завышенной
+    оценке, <1 опускает при заниженной. Подъём ограничен capacity —
+    MAX_CONTEXT − система − запас: физическое окно модели. Без этого клампа
+    factor=1.5 давал бюджет больше окна, окно не сжималось, и первый запрос
+    гарантированно ловил context_length_exceeded (спасалась только аварийная
+    ступень 0.6/0.35 — лишний круг и потерянный запрос).
+    """
+    budget = int(budget_for(system_tokens, max_context) * max(0.1, float(factor)))
+    cap = capacity_for(system_tokens, max_context)
+    return max(512, min(budget, cap))
 
 
 # ===== ИНДИКАТОР ЗАПОЛНЕНИЯ ОКНА =====

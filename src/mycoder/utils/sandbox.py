@@ -138,6 +138,28 @@ def is_root(path) -> bool:
     return any(os.path.normcase(str(r)) == target for r in roots()[0])
 
 
+def service_dir() -> Path:
+    """Служебная папка агента (DATA_DIR): .env, чекпоинты, база знаний, логи."""
+    try:
+        return canonical(config.DATA_DIR.resolve())
+    except OSError:
+        return canonical(Path(str(config.DATA_DIR)))
+
+
+def is_service_dir(path) -> bool:
+    """path — сама служебная папка или что-то внутри неё.
+
+    Отдельная функция (а не часть roots()): DATA_DIR не является корнем доступа,
+    она принадлежит агенту, и инструменты агента не имеют к ней доступа вообще —
+    включая удаление самой папки.
+    """
+    try:
+        target = canonical(Path(str(path)).resolve())
+    except (OSError, ValueError):
+        return False
+    return _within(service_dir(), target)
+
+
 # --- Отказ -------------------------------------------------------------------
 
 def _rel_to_roots(target: Path) -> List[str]:
@@ -260,13 +282,17 @@ def resolve_write(path, base=None, tool: str = "") -> Path:
             f"Папка подключена только для чтения ({root}): запись в '{path}' запрещена. "
             f"Для записи добавь её в ALLOWED_DIRS без префикса ro:."
         )
-    data_dir = canonical(config.DATA_DIR.resolve())
-    if _within(data_dir, target) and target != data_dir:
+    data_dir = service_dir()
+    # Вся служебная папка закрыта целиком — включая её же корень. Раньше условие
+    # «target != data_dir» пропускало delete_dir(".mycoder"): rmtree по .env,
+    # чекпоинтам, базе знаний и PROJECT_STATE.md.
+    if _within(data_dir, target):
         log_denial(tool or "path", str(path), f"служебная папка {data_dir.name}")
         raise SandboxError(
             f"Служебная папка '{data_dir}' принадлежит агенту (логи, чекпоинты, база "
-            f"знаний, .env, промпты): изменять её инструментами нельзя. Правь встроенный "
-            f"шаблон пакета или попроси пользователя сделать это вручную."
+            f"знаний, .env, промпты): изменять, перемещать и удалять её инструментами "
+            f"нельзя. Правь встроенный шаблон пакета или попроси пользователя сделать "
+            f"это вручную."
         )
     blocked = _denied_pattern(target)
     if blocked:
@@ -413,7 +439,11 @@ def _check_literal(raw, cwd: Path, problems: List[str], kind: str, write: bool =
     expanded = os.path.expandvars(os.path.expanduser(token))
     # POSIX-абсолютные пути проверяем только когда они существуют: в sed/awk
     # 's|/usr/local|/opt|g' — это текст шаблона, а не обращение к файлу.
-    if expanded.startswith("/") and os.name == "nt" and not os.path.exists(expanded):
+    # Исключение — запись (редирект/флаг вывода): там «/tmp/out.txt» на Windows
+    # означает «<корень диска>\tmp\out.txt» и создаёт файл вне рабочей папки,
+    # поэтому отсутствие файла ещё не разрешение писать.
+    if (expanded.startswith("/") and os.name == "nt" and not write
+            and not os.path.exists(expanded)):
         return
     target = _abs(expanded, cwd)
     if target.is_file() and target.suffix.lower() in _EXEC_EXTS:

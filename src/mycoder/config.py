@@ -24,6 +24,16 @@ def _data_dir_before_env() -> Path:
     return _work_dir_before_env() / ".mycoder"
 
 
+def _env_key(candidate: Path) -> str:
+    """Ключ файла .env для дедупликации: один и тот же файл, записанный разными
+    путями (DATA_DIR и WORK_DIR/.mycoder совпадают, 8.3-имена, симлинки),
+    не должен применяться дважды."""
+    try:
+        return str(Path(candidate).resolve()).casefold()
+    except OSError:
+        return str(candidate).casefold()
+
+
 def load_env_files(package_env: Path, data_dir: Path, work_dir: Path) -> list:
     """
     Загружает .env в порядке приоритета: пакет (база) -> окружение -> проект.
@@ -32,12 +42,17 @@ def load_env_files(package_env: Path, data_dir: Path, work_dir: Path) -> list:
     приоритета (первый — определяющий).
     """
     applied = []
+    seen = set()
     if package_env.is_file():
         load_dotenv(package_env)
-    for candidate in dict.fromkeys([data_dir / ".env", work_dir / ".mycoder" / ".env"]):
-        if candidate.is_file():
-            load_dotenv(candidate, override=True)
-            applied.append(candidate)
+        seen.add(_env_key(package_env))
+    for candidate in (data_dir / ".env", work_dir / ".mycoder" / ".env"):
+        key = _env_key(candidate)
+        if key in seen or not candidate.is_file():
+            continue
+        seen.add(key)
+        load_dotenv(candidate, override=True)
+        applied.append(candidate)
     return applied + ([package_env] if package_env.is_file() else [])
 
 
@@ -296,6 +311,18 @@ class Config:
     RAG_FILE_EXTENSIONS = os.getenv("RAG_FILE_EXTENSIONS") or ".*"
     RAG_MAX_FILE_SIZE = int(os.getenv("RAG_MAX_FILE_SIZE", str(1024 * 1024)))  # байт
 
+    # RepoMap — статическая карта кода (структура/символы/импорты/граф вызовов).
+    # Дополняет RAG: RAG ищет «смысл» по чанкам, карта — «где объявлено и кто зовёт».
+    # По умолчанию выключена, как и RAG: инструмент добавляет пакет грамматик и
+    # блок контекста. При включении карта строится один раз и кэшируется по mtime.
+    REPO_MAP_ENABLED = os.getenv("REPO_MAP_ENABLED", "false").lower() in ("1", "true", "yes", "on")
+    # Вставлять карту в системный контекст (сверху, после PROJECT_STATE).
+    # false — модель вызывает инструмент repo_map сама, когда он нужен.
+    REPO_MAP_IN_PROMPT = os.getenv("REPO_MAP_IN_PROMPT", "false").lower() in ("1", "true", "yes", "on")
+    REPO_MAP_BUDGET = int(os.getenv("REPO_MAP_BUDGET", "6000"))        # символов на карту
+    REPO_MAP_MAX_DEPTH = int(os.getenv("REPO_MAP_MAX_DEPTH", "0"))      # 0 — без ограничения
+    REPO_MAP_MAX_FILES = int(os.getenv("REPO_MAP_MAX_FILES", "5000"))
+
     # Внешние MCP-серверы (Jira, Confluence, GitLab и т.п.): агент только ПОДКЛЮЧАЕТСЯ
     # к ним по URL (streamable HTTP) и получает их инструменты. Своих серверов агент не
     # запускает. Серверы задаются нумерованными переменными MCP_N_* (N=1..K):
@@ -306,6 +333,9 @@ class Config:
     # Пустой MCP_N_NAME (или пропуск номера) завершает список. По умолчанию выключено.
     MCP_ENABLED = os.getenv("MCP_ENABLED", "false").lower() in ("1", "true", "yes", "on")
     MCP_TIMEOUT = max(1, int(os.getenv("MCP_TIMEOUT", "60")))
+    # Пауза перед единственным автоматическим повтором вызова MCP-инструмента
+    # после транспортной ошибки (обрыв/таймаут/рестарт сервера), сек.
+    MCP_RETRY_DELAY = max(0.0, float(os.getenv("MCP_RETRY_DELAY", "1.0")))
     MCP_SERVERS = _parse_mcp_servers()
     
     # Кодировки: сначала utf-8, затем эти (через запятую)
@@ -402,6 +432,8 @@ class Config:
     PROJECT_STATE_FILE = DATA_DIR / "PROJECT_STATE.md"
     # Уровень 2: план текущей задачи (живёт только время выполнения пункта)
     PLAN_FILE = DATA_DIR / "active_plan.json"
+    # Кэш карты репозитория (RepoMap): {"version": 1, "files": {rel: entry}}
+    REPO_MAP_CACHE = DATA_DIR / "repo_map.json"
 
     # Песочница: границы доступа ИНСТРУМЕНТОВ агента к файловой системе.
     # Вне рабочих корней запрещены и чтение, и запись; расширить доступ можно только

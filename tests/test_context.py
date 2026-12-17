@@ -223,13 +223,37 @@ def test_calibrate_budget_disabled(monkeypatch):
 
 
 def test_budget_capped_at_physical_limit(monkeypatch):
-    """Итоговый budget не превышает физический budget_for (min(1.0,factor))."""
+    """effective_budget = budget_for × factor, но не выше ёмкости диалога.
+
+    Регресс 1: применялся min(1.0, factor) — при завышенной оценке (factor>1)
+    бюджет нельзя было поднять, и он хронически сползал к 0.5 (вытеснение при
+    незагруженном окне).
+    Регресс 2: после снятия min(1.0, …) множитель стал симметричным [0.5, 1.5],
+    но без клампа budget_for·1.5 превышал физическое окно: окно не сжималось, и
+    первый запрос ловил context_length_exceeded. Теперь потолок — capacity.
+
+    Тест фиксирует конфиг сам: значения не должны зависеть от .env окружения.
+    """
     from mycoder.utils import context as c2
-    base = c2.budget_for(0)
-    # Даже при factor>1 budget = base*min(1.0,factor) = base
-    assert int(base * min(1.0, 1.4)) == base
-    # При factor<1 budget меньше
-    assert int(base * min(1.0, 0.7)) < base
+    monkeypatch.setattr(config, "MAX_CONTEXT", 128_000, raising=False)
+    monkeypatch.setattr(config, "MAX_TOKENS", 8_192, raising=False)
+    monkeypatch.setattr(type(config), "_ctx_safety", property(lambda self: 5_360))
+    monkeypatch.setattr(config, "CONTEXT_SAFETY_PERCENT", 0, raising=False)
+
+    base = c2.budget_for(0)          # 128000 - 8192 - 5360 = 114448
+    cap = c2.capacity_for(0)         # 128000 - 5360 = 122640
+    assert base < cap
+
+    # factor<1 — бюджет меньше базового (недооценка окна)
+    assert c2.effective_budget(0, 0.7) == int(base * 0.7)
+    # factor>1 — бюджет растёт, но упирается в ёмкость, а не в окно за её пределами
+    mid = c2.effective_budget(0, 1.05)
+    assert base < mid <= cap
+    assert c2.effective_budget(0, 1.5) == cap, "калибровка не выводит запрос за окно"
+    # заведомо безумный множитель тоже ограничен
+    assert c2.effective_budget(0, 10.0) == cap
+    # большой системный блок уменьшает и бюджет, и ёмкость
+    assert c2.effective_budget(60_000, 1.5) <= c2.capacity_for(60_000)
 
 
 # ===== РЕТРАИ ВЫЗОВА МОДЕЛИ =====
@@ -710,6 +734,30 @@ def test_capacity_for_ignores_answer_reserve():
 
 # ===== Порог компакта привязан к ёмкости, а не к бюджету вытеснения =====
 
+@pytest.fixture
+def pinned_compact_thresholds(monkeypatch):
+    """Окно и пороги микро-компакта зафиксированы, а не унаследованы из окружения.
+
+    Регресс на негерметичность тестов. Эти три теста описывают конкретный
+    сценарий загрузки окна («вывод ~4000 символов», «ёмкость 120k», «порог 70%»),
+    но брали масштабы из рабочего конфига:
+      * `_compact_min_chars` = MAX_CONTEXT·0.01·CHARS_PER_TOKEN — при
+        MAX_CONTEXT_TOKENS=268000 порог становился 6700 символов, тестовые куски
+        под него не попадали, компакт не срабатывал;
+      * CHARS_PER_TOKEN — перевод символов в токены: при 1.2 та же история
+        «весила» уже 133k токенов и вытеснение стартовало там, где по сценарию
+        его быть не должно.
+    Пороги и масштаб должны быть частью сценария теста, а не ambient-.env.
+    """
+    monkeypatch.setattr(config, "MAX_CONTEXT", 128_000, raising=False)
+    monkeypatch.setattr(config, "MAX_TOKENS", 8_192, raising=False)
+    monkeypatch.setattr(config, "CHARS_PER_TOKEN", 2.5, raising=False)
+    monkeypatch.setattr(type(config), "_ctx_safety", property(lambda self: 5_360))
+    monkeypatch.setattr(type(config), "_compact_min_chars", property(lambda self: 1000))
+    monkeypatch.setattr(type(config), "_compact_excerpt_chars", property(lambda self: 1500))
+    monkeypatch.setattr(type(config), "_compact_keep_recent", property(lambda self: 6))
+
+
 def test_compact_threshold_uses_capacity_not_budget(monkeypatch):
     """Компакт не срабатывает, пока окно не заполнит COMPACT_START_PERCENT ёмкости.
 
@@ -729,7 +777,7 @@ def test_compact_threshold_uses_capacity_not_budget(monkeypatch):
     assert stats["capacity"] == 120_000
 
 
-def test_compact_uses_capacity_even_when_budget_small(monkeypatch):
+def test_compact_uses_capacity_even_when_budget_small(monkeypatch, pinned_compact_thresholds):
     """Порог от ёмкости, а не от бюджета вытеснения.
 
     Окно ~65k. При ёмкости 120k (порог 70% = 84k) компакт НЕ срабатывает —
@@ -771,7 +819,7 @@ def test_keep_recent_are_message_counts_not_tokens():
     assert 0 < cfg._keep_recent_tool_outputs <= 32
 
 
-def test_micro_compact_works_with_many_messages(monkeypatch):
+def test_micro_compact_works_with_many_messages(monkeypatch, pinned_compact_thresholds):
     """При сотнях выводов микро-компакт срабатывает и вытеснения НЕ требуется.
 
     Регресс на баг «keep в токенах»: без ручных патчей, при дефолтных keep,
@@ -824,7 +872,7 @@ def test_fit_window_keeps_system_note_when_dropping(monkeypatch):
 
 # ===== Порог компакта соразмерен калибровке (factor) =====
 
-def test_compact_threshold_respects_calibration_factor(monkeypatch):
+def test_compact_threshold_respects_calibration_factor(monkeypatch, pinned_compact_thresholds):
     """Порог компакта считается в тех же единицах, что индикатор «ёмкость %».
 
     Регресс: триггер сравнивал СЫРУЮ оценку с ёмкостью в РЕАЛЬНЫХ токенах, а
@@ -855,3 +903,65 @@ def test_compact_threshold_respects_calibration_factor(monkeypatch):
     cal = ctx.count_tokens(messages)
     assert cal > 121_000 * 0.70, "калиброванные токены должны превышать 70% ёмкости"
     assert stats["compacted"] > 0, "при ≥70% ёмкости (по калибровке) микро-компакт обязан сработать"
+
+
+# ===== _sanitize: каскадное удаление осиротевших сообщений =====
+
+def test_sanitize_removes_partially_answered_ai_with_orphaned_tool():
+    """AIMessage с вызовами [A, B], ответ B вытеснен → уходит и AIMessage, и ответ A.
+
+    Регресс: однопроходный _sanitize считал parents ДО удаления, поэтому
+    ToolMessage(A) проходил проверку и оставался без родителя → API 400
+    («tool message without preceding tool_calls»).
+    """
+    ai = AIMessage(content="", tool_calls=[
+        {"id": "A", "name": "read_file", "args": {"path": "a.py"}, "type": "tool_call"},
+        {"id": "B", "name": "read_file", "args": {"path": "b.py"}, "type": "tool_call"},
+    ])
+    tool_a = ToolMessage(content="результат A", tool_call_id="A")
+    window = [HumanMessage(content="задача"), ai, tool_a]
+
+    out = ctx._sanitize(window)
+    assert not any(m is ai for m in out), "AIMessage без ответа B должен уйти"
+    assert not any(m is tool_a for m in out), "осиротевший ответ A не должен оставаться"
+    assert len(out) == 1 and isinstance(out[0], HumanMessage)
+
+
+def test_sanitize_cascade_two_levels():
+    """Каскад: удаление AIMessage осиротивает ToolMessage, который сам был
+    ответом — цепочка должна раскручиваться до неподвижной точки."""
+    ai1 = AIMessage(content="", tool_calls=[
+        {"id": "A", "name": "edit_file", "args": {"path": "a.py"}, "type": "tool_call"},
+    ])
+    tool_a = ToolMessage(content="ok", tool_call_id="A")
+    ai2 = AIMessage(content="", tool_calls=[
+        {"id": "B", "name": "run_command", "args": {"command": "pytest"}, "type": "tool_call"},
+        {"id": "C", "name": "read_file", "args": {"path": "c.py"}, "type": "tool_call"},
+    ])
+    tool_b = ToolMessage(content="ok", tool_call_id="B")
+    # ответ C вытеснен: ai2 уходит (не все ответы), tool_b становится сиротой
+    window = [HumanMessage(content="задача"), ai1, tool_a, ai2, tool_b]
+
+    out = ctx._sanitize(window)
+    assert any(m is ai1 for m in out) and any(m is tool_a for m in out), "полная пара остаётся"
+    assert not any(m is ai2 for m in out), "AIMessage без ответа C должен уйти"
+    assert not any(m is tool_b for m in out), "осиротевший ответ B не должен оставаться"
+
+
+def test_sanitize_keeps_valid_window_and_protected():
+    """Валидное окно не меняется; защищённое сообщение не удаляется."""
+    pair = _tool_pair("call-1", "данные")
+    human = HumanMessage(content="задача")
+    window = [human] + pair
+
+    out = ctx._sanitize(window, protected=human)
+    assert out == window, "валидное окно должно проходить без изменений"
+
+
+def test_sanitize_trims_leading_tool_messages():
+    """Ведущий ToolMessage (родитель срезан началом окна) уходит."""
+    tool = ToolMessage(content="осиротевший", tool_call_id="x")
+    human = HumanMessage(content="задача")
+    pair = _tool_pair("call-1", "данные")
+    out = ctx._sanitize([tool, human] + pair)
+    assert out[0] is human, "окно не должно начинаться с ToolMessage"

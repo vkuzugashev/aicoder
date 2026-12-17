@@ -22,6 +22,8 @@ dependencies = [
     "tenacity==9.1.4",
     "scikit-learn",
     "numpy",
+    "tree-sitter==0.27.0",
+    "tree-sitter-language-pack==2.2.0",
 ]
 
 [project.scripts]
@@ -35,5 +37,8 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-mycoder = ["prompts/*.txt", ".env"]
+# Реальный .env в состав пакета НЕ входит: в нём API-ключи и заголовки MCP,
+# и package-data уносил бы их в собранный wheel. Шаблон настроек — .env.example
+# в корне репозитория (он не является package-data).
+mycoder = ["prompts/*.txt"]
 

@@ -119,13 +119,15 @@ def npm_build(path: str, options: str = ''):
 
 
 @tool
-def run_command(command: str, path: str = "", timeout: int = 0) -> str:
+def run_command(command: str, path: str = "", timeout: int = 0,
+                confirm: bool = False) -> str:
     """
     Выполняет shell-команду в рабочей директории и возвращает результат.
     Параметры:
     - command: строка команды (python --version, git status, pytest -q, node x.js, pip install ...).
     - path: подпапка внутри рабочей (cwd); пусто = корень рабочей папки проекта.
     - timeout: секунд ожидания; 0 = значение по умолчанию (SHELL_TIMEOUT).
+    - confirm: True — подтверждение человека, обязательное при APPROVE_COMMANDS=true.
     Возвращает код возврата и вывод (stdout+stderr), обрезанный до лимита.
     Не запускай интерактивные/бесконечные процессы (dev-серверы, --watch) без небольшого timeout.
     Песочница: команда не должна обращаться к путям вне рабочей папки — такие вызовы
@@ -149,21 +151,25 @@ def run_command(command: str, path: str = "", timeout: int = 0) -> str:
         return sandbox.denial_text(command, problems, "run_command")
 
     t = timeout if timeout and timeout > 0 else config.SHELL_TIMEOUT
+
+    # Approval: если включён — просим пользователя подтвердить (паттерн close_item).
+    # До строки «запускаю» и до запуска процесса: неподтверждённая команда не должна
+    # выглядеть запущенной и не должна ничего менять в проекте.
+    if config.APPROVE_COMMANDS and not confirm:
+        return (f"⏸️ Требуется подтверждение. Команда: `{command}` (cwd={cwd}, лимит {int(t)}s). "
+                f"Спроси пользователя и повтори вызов с confirm=True, если он подтвердил.")
+
     # Строка ДО запуска: молчаливое ожидание длинной команды выглядит как зависание.
     say(f"🖥️ run_command: {command}  (cwd={cwd}, лимит {int(t)}s, "
         f"Ctrl+Break — прервать ход)")
 
-    # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
-    if config.APPROVE_COMMANDS:
-        return (f"⏸️ Требуется подтверждение. Команда: `{command}` (cwd={cwd}, лимит {int(t)}s). "
-                f"Подтверди (вызови run_command снова с тем же command) или откажи.")
-
     res = processes.run_shell(command, cwd=str(cwd), timeout=t, label=command.strip(),
                               env=sandbox.child_env(cwd))
 
-    if _interrupted(res):
+    stop = _interrupted(res)      # один раз: функция собирает строку ответа
+    if stop:
         say(f"   ⛔ прервано на {res.elapsed:.1f}s (процесс снят вместе с потомками)")
-        return _interrupted(res)
+        return stop
     if res.timed_out:
         say(f"   ⏱ таймаут {int(t)}s — процесс убит")
         return f"❌ Таймаут: команда превысила {t}s (процесс убит): {command}"

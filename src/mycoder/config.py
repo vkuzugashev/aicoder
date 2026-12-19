@@ -296,6 +296,18 @@ class Config:
     RAG_FILE_EXTENSIONS = os.getenv("RAG_FILE_EXTENSIONS") or ".*"
     RAG_MAX_FILE_SIZE = int(os.getenv("RAG_MAX_FILE_SIZE", str(1024 * 1024)))  # байт
 
+    # RepoMap — статическая карта кода (структура/символы/импорты/граф вызовов).
+    # Дополняет RAG: RAG ищет «смысл» по чанкам, карта — «где объявлено и кто зовёт».
+    # По умолчанию выключена, как и RAG: инструмент добавляет пакет грамматик и
+    # блок контекста. При включении карта строится один раз и кэшируется по mtime.
+    REPO_MAP_ENABLED = os.getenv("REPO_MAP_ENABLED", "false").lower() in ("1", "true", "yes", "on")
+    # Вставлять карту в системный контекст (сверху, после PROJECT_STATE).
+    # false — модель вызывает инструмент repo_map сама, когда он нужен.
+    REPO_MAP_IN_PROMPT = os.getenv("REPO_MAP_IN_PROMPT", "false").lower() in ("1", "true", "yes", "on")
+    REPO_MAP_BUDGET = int(os.getenv("REPO_MAP_BUDGET", "6000"))        # символов на карту
+    REPO_MAP_MAX_DEPTH = int(os.getenv("REPO_MAP_MAX_DEPTH", "0"))      # 0 — без ограничения
+    REPO_MAP_MAX_FILES = int(os.getenv("REPO_MAP_MAX_FILES", "5000"))
+
     # Внешние MCP-серверы (Jira, Confluence, GitLab и т.п.): агент только ПОДКЛЮЧАЕТСЯ
     # к ним по URL (streamable HTTP) и получает их инструменты. Своих серверов агент не
     # запускает. Серверы задаются нумерованными переменными MCP_N_* (N=1..K):
@@ -405,6 +417,8 @@ class Config:
     PROJECT_STATE_FILE = DATA_DIR / "PROJECT_STATE.md"
     # Уровень 2: план текущей задачи (живёт только время выполнения пункта)
     PLAN_FILE = DATA_DIR / "active_plan.json"
+    # Кэш карты репозитория (RepoMap): {"version": 1, "files": {rel: entry}}
+    REPO_MAP_CACHE = DATA_DIR / "repo_map.json"
 
     # Песочница: границы доступа ИНСТРУМЕНТОВ агента к файловой системе.
     # Вне рабочих корней запрещены и чтение, и запись; расширить доступ можно только

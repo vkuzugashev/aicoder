@@ -60,6 +60,7 @@ from ..tools.state_tools import (
     update_state_section, set_item_status, start_item, complete_plan_step, close_item,
 )
 from ..tools.context_tools import drop_context
+from ..tools.repo_map_tools import repo_map
 from ..tools.mcp_tools import load_mcp_tools, set_cancel_probe
 from ..utils.project_state import ProjectState, load_plan, plan_to_context_block
 
@@ -122,6 +123,11 @@ if config.RAG_ENABLED:
     # их схемы уходят в каждый запрос модели, а хранилище тянет Chroma и эмбеддинги.
     BASE_TOOLS += [search_memory, get_decisions, search_codebase]
 
+if config.REPO_MAP_ENABLED:
+    # Карта репозитория — не завязана на RAG: это альтернативная навигация
+    # (структура/символы/вызовы) на tree-sitter, без Chroma и эмбеддингов.
+    BASE_TOOLS += [repo_map]
+
 if config.MODEL_CONTEXT_CONTROL:
     # Модель сама управляет контекстом: явно удаляет выводы, которые уже использовала.
     BASE_TOOLS += [drop_context]
@@ -150,6 +156,15 @@ if config.MCP_ENABLED:
     # при обрыве соединения не отличить.
     set_cancel_probe(_user_interrupted)
     tools += load_mcp_tools()
+
+
+def _repo_map_available() -> bool:
+    """Установлен ли пакет грамматик для карты кода (независимо от флага)."""
+    try:
+        import tree_sitter_language_pack  # noqa: F401
+        return True
+    except Exception:
+        return False
 
 
 def get_system_prompt():
@@ -181,6 +196,28 @@ def get_system_prompt():
         values["MEMORY_HINT"] = (
             f"Памяти диалога нет: опорные факты и решения записывай в "
             f"{config.PROJECT_STATE_FILE} через update_state_section."
+        )
+    # Карта репозитория: при включённом RAG это второй, «структурный» канал поиска
+    # (RAG — что написано, карта — где объявлено и кто вызывает); без RAG — основной.
+    if config.REPO_MAP_ENABLED:
+        if config.RAG_ENABLED:
+            values["CONTEXT_HINT"] += (
+                " Где объявлено и кто вызывает — repo_map(query), где написан смысл — "
+                "search_codebase(query)."
+            )
+        else:
+            values["CONTEXT_HINT"] = (
+                "Структуру проекта и место объявления ищи через repo_map(path, query) — "
+                "это карта классов/функций с сигнатурами и вызовами; затем читай файлы "
+                "read_file. read_file(path) без границ отдаёт файл целиком, если он не "
+                "больше 400 строк; дроби только большие файлы: read_file(path, start_line, end_line)."
+            )
+    elif _repo_map_available():
+        # Карта есть в установленном пакете, но выключена флагом. Без этой строки
+        # модель на вопрос «есть ли RepoMap?» отвечает «нет», хотя дело в настройке.
+        values["CONTEXT_HINT"] += (
+            f" Инструмент карты кода (repo_map) есть, но выключен: включи "
+            f"REPO_MAP_ENABLED=true в {config.DATA_DIR / '.env'} и перезапусти агент."
         )
     # Границы доступа: модели нужно знать не «старайся не выходить», а что именно
     # закрыто и как это легально расширить — иначе она ищет обход через run_command.
@@ -227,6 +264,19 @@ def _build_system_context() -> str:
     else:
         blocks.append("=== СОСТОЯНИЕ ПРОЕКТА ОТСУТСТВУЕТ ===\n"
                       "При первой возможности вызови init_project_state (цели, структура, дорожная карта).")
+
+    # Уровень 3 (структура кода): карта репозитория. По умолчанию НЕ вставляется —
+    # модель вызывает инструмент repo_map с фильтром, чтобы не съедать окно.
+    # Если REPO_MAP_IN_PROMPT=true, сжатый срез идёт после состояния, до плана,
+    # и, как состояние, не вытесняется (он небольшой — ограничен REPO_MAP_BUDGET).
+    if config.REPO_MAP_ENABLED and config.REPO_MAP_IN_PROMPT:
+        try:
+            from ..utils import repo_map as repomap
+            data = repomap.build(max_files=config.REPO_MAP_MAX_FILES, with_calls=False)
+            blocks.append("=== КАРТА РЕПОЗИТОРИЯ (структура кода) ===\n"
+                          + repomap.render(data, max_chars=config.REPO_MAP_BUDGET))
+        except Exception as exc:
+            blocks.append(f"=== КАРТА РЕПОЗИТОРИЯ: недоступна ({exc}) ===")
 
     # Уровень 2: план текущей задачи — только пока есть активная задача.
     plan_block = plan_to_context_block()
@@ -1631,7 +1681,9 @@ async def main():
         stats = rag.get_stats()
         print(f"[DOC] Code: {stats['code_docs']} docs | [HIST] History: {stats['memory_docs']} entries")
     print(f"[MODEL] {config.MODEL_NAME}")
-    print(f"[CFG] .env: {_env_summary()} | rag={'on' if config.RAG_ENABLED else 'off'}")
+    print(f"[CFG] .env: {_env_summary()} | rag={'on' if config.RAG_ENABLED else 'off'}"
+          f" | repo_map={'on' if config.REPO_MAP_ENABLED else 'off'}"
+          f" | tools={len(tools)}")
     print(f"[SANDBOX] {sandbox.startup_notice()}")
     broad = sandbox.too_broad()
     if broad and config.SANDBOX_MODE != "off" and not config.ALLOW_BROAD_WORK_DIR:

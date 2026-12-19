@@ -14,6 +14,24 @@ def _parse_steps(steps: str) -> list:
     return [s.strip() for s in str(steps).splitlines() if s.strip()][:config.PLAN_MAX_LINES]
 
 
+def _auto_structure() -> str:
+    """Автогенерация раздела «структура» из карты репозитория (RepoMap).
+
+    Вызывается, только если модель передала пустой structure: тогда раздел
+    заполняется детерминированно (папки + ключевые символы), и PROJECT_STATE.md
+    и карта не расходятся. Любая ошибка — пустая строка: инициализация
+    состояния не должна падать из-за парсера.
+    """
+    if not getattr(config, "REPO_MAP_ENABLED", False):
+        return ""
+    try:
+        from ..utils import repo_map as repomap
+        data = repomap.build(max_files=config.REPO_MAP_MAX_FILES)
+        return repomap.summarize_for_state(data, max_bytes=config.STATE_MAX_BYTES // 2)
+    except Exception:
+        return ""
+
+
 @tool
 def init_project_state(goals: str, structure: str, roadmap: str = "") -> str:
     """
@@ -24,7 +42,9 @@ def init_project_state(goals: str, structure: str, roadmap: str = "") -> str:
         return "❌ Состояние уже существует. Правь разделы через update_state_section / set_item_status."
     st = ProjectState()
     st.goals = goals
-    st.structure = structure
+    # Пустой structure дополняем из карты: модель часто инициализирует состояние
+    # «на глаз», а дерево папок и ключевые символы дешевле взять из RepoMap.
+    st.structure = structure or _auto_structure()
     for line in roadmap.splitlines():
         line = line.strip()
         if not line or "|" not in line:

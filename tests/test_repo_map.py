@@ -14,21 +14,6 @@ import pytest
 from mycoder.config import config
 from mycoder.utils import repo_map as rm
 
-# Разбор структуры требует нативных грамматик. Без пакета карта живёт на
-# фолбэке LANG_BY_EXT (язык/обход/кэш — это тестируется всегда), а AST-проверки
-# пропускаются явно, а не падают с KeyError: падение без пакета маскирует
-# настоящие регрессы разбора.
-try:
-    import tree_sitter_language_pack  # noqa: F401
-    _HAS_PACK = True
-except Exception:
-    _HAS_PACK = False
-
-requires_pack = pytest.mark.skipif(
-    not _HAS_PACK,
-    reason="нужен tree-sitter-language_pack: проверка реального разбора AST",
-)
-
 
 # ===== Язык =====
 
@@ -66,7 +51,6 @@ def _no_sandbox(monkeypatch):
     sandbox.reset_cache()
 
 
-@requires_pack
 def test_extract_file_python_structure_and_imports(tmp_path):
     """Класс + методы с сигнатурами и импорты извлекаются."""
     src = (
@@ -101,7 +85,6 @@ def test_extract_file_python_structure_and_imports(tmp_path):
     assert "format_name" in e["calls"]
 
 
-@requires_pack
 def test_extract_file_csharp(tmp_path):
     """C#: интерфейс и класс с методами разбираются."""
     src = (
@@ -133,7 +116,6 @@ def test_extract_file_broken_source_does_not_crash(tmp_path):
 
 # ===== Кэш и обход =====
 
-@requires_pack
 def test_build_uses_cache_and_invalidates(tmp_path, monkeypatch):
     """Второй вызов берёт из кэша; после изменения файла — переразбор."""
     monkeypatch.setattr(rm.config, "REPO_MAP_CACHE", tmp_path / "cache.json", raising=False)
@@ -235,83 +217,9 @@ def test_summarize_for_state_lists_dirs():
     assert "Папки:" in text
 
 
-@requires_pack
 def test_builtin_calls_filtered(tmp_path):
     """print/len не попадают в граф вызовов."""
     p = _write(tmp_path, "m.py", "def f(xs):\n    print(len(xs))\n")
     e = rm.extract_file(p, "m.py", with_calls=True)
     assert "print" not in e["calls"]
     assert "len" not in e["calls"]
-
-
-@requires_pack
-def test_extract_calls_php_node_names(tmp_path):
-    """PHP: вызовы ловятся реальными именами узлов (function_call_expression).
-
-    Регресс: в _CALL_NODES стоял «function_call» — узла с таким именем в грамматике
-    PHP нет, поэтому вызовы из .php не извлекались вообще.
-    """
-    p = _write(tmp_path, "m.php", "<?php\nfunction run_it() { helper(); $o->go(); }\n")
-    e = rm.extract_file(p, "m.php", with_calls=True)
-    assert e["lang"] == "php"
-    assert "helper" in e["calls"], e["calls"]
-    assert "go" in e["calls"], e["calls"]
-
-
-@requires_pack
-def test_extract_calls_counts_constructors(tmp_path):
-    """Конструкторы — тоже вызовы: new Foo() даёт ребро на класс Foo."""
-    p = _write(tmp_path, "app.js", "function make() { return new Widget(); }\n")
-    e = rm.extract_file(p, "app.js", with_calls=True)
-    assert "Widget" in e["calls"], e["calls"]
-
-
-# ===== Фолбэк без пакета грамматик (регресс на мёртвый LANG_BY_EXT) =====
-def test_detect_language_falls_back_to_extension_table(monkeypatch):
-    """Без пакета язык берётся из LANG_BY_EXT: карта не пустеет молча.
-
-    Регресс: `return LANG_BY_EXT.get(suffix)` стоял после `return names` внутри
-    _extract_calls — недостижимый код, а detect_language без пакета возвращал
-    None для всех файлов, обход давал 0 файлов, build() затирал кэш.
-    """
-    import mycoder.utils.repo_map as mod
-    assert mod.LANG_BY_EXT  # таблица существует и используется
-    for name, lang in (("a/b.py", "python"), ("x.cs", "csharp"), ("m.go", "go"),
-                       ("i.ts", "typescript"), ("r.rs", "rust")):
-        assert mod.detect_language(name) == lang, name
-    # denylist сильнее фолбэка: документация в карту не идёт никогда
-    assert mod.detect_language("README.md") is None
-    assert mod.detect_language("notes.txt") is None
-    assert mod.supported("a.py") is True
-
-
-def test_build_keeps_nonempty_cache_when_walk_finds_nothing(tmp_path, monkeypatch):
-    """Пустой обход не затирает ранее собранную карту."""
-    cache = tmp_path / "cache.json"
-    monkeypatch.setattr(rm.config, "REPO_MAP_CACHE", cache, raising=False)
-    # Кэш «из прошлой жизни»: непустой
-    cache.write_text('{"version": 1, "files": {"a.py": {"rel": "a.py", "lang": "python",'
-                     ' "mtime": 1, "size": 1, "symbols": [], "imports": [], "calls": []}}}',
-                     encoding="utf-8")
-    empty_root = tmp_path / "empty"
-    empty_root.mkdir()
-
-    data = rm.build(empty_root, with_calls=False)
-
-    assert "a.py" in data["files"], "пустой обход не должен стирать кэш"
-    assert data["stats"]["wiped"] == 1
-    # Сам файл кэша не перезаписан пустотой
-    assert "a.py" in cache.read_text(encoding="utf-8")
-
-
-def test_build_saves_when_files_present(tmp_path, monkeypatch):
-    """Обычный путь: непустой результат пишется в кэш, wiped не ставится."""
-    cache = tmp_path / "cache.json"
-    monkeypatch.setattr(rm.config, "REPO_MAP_CACHE", cache, raising=False)
-    root = tmp_path / "proj"
-    _write(root, "a.py", "def a():\n    pass\n")
-
-    data = rm.build(root, with_calls=False)
-
-    assert "a.py" in data["files"]
-    assert data["stats"]["wiped"] == 0

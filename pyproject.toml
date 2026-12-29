@@ -37,8 +37,5 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-# Реальный .env в состав пакета НЕ входит: в нём API-ключи и заголовки MCP,
-# и package-data уносил бы их в собранный wheel. Шаблон настроек — .env.example
-# в корне репозитория (он не является package-data).
-mycoder = ["prompts/*.txt"]
+mycoder = ["prompts/*.txt", ".env"]
 

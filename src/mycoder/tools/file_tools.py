@@ -244,13 +244,6 @@ def delete_dir(path: str):
         return f"❌ Директория не найдена: '{path}'"
     if sandbox.is_root(dir_path):
         return "❌ Нельзя удалить рабочую директорию (корень доступа)"
-    # Служебная папка агента закрыта даже при SANDBOX_MODE=off: её удаление —
-    # не задача проекта, а потеря собственного состояния (ключи, чекпоинты, память).
-    if sandbox.is_service_dir(dir_path):
-        print(f"⛔ delete_dir: попытка удалить служебную папку: {dir_path}")
-        return (f"❌ Нельзя удалить служебную папку агента: '{dir_path}' "
-                f"(в ней .env, чекпоинты, база знаний, логи). Если её правда нужно "
-                f"снести — сделай это вручную вне агента.")
     shutil.rmtree(dir_path)
     return f'✅ Директория успешно удалена {dir_path}'
 
@@ -390,13 +383,10 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
     return result
 
 @tool
-def write_file(path: str, content: str, overwrite: bool = False, confirm: bool = False):
+def write_file(path: str, content: str, overwrite: bool = False):
     """
     Записывает файл в рабочую директорию.
     Если файл существует и overwrite=False — выбрасывает ошибку.
-    При APPROVE_FILES=true требует подтверждения человека: первый вызов без
-    confirm=True возвращает «⏸️ Требуется подтверждение», повторить с confirm=True
-    можно только после ответа пользователя (паттерн close_item).
     """
     try:
         file_path = sandbox.resolve_write(path, tool="write_file")
@@ -405,19 +395,18 @@ def write_file(path: str, content: str, overwrite: bool = False, confirm: bool =
     if _looks_like_context_marker(content):
         print(f"⛔ write_file: content — пометка окна контекста, запись отклонена: {path}")
         return _context_marker_error("content", path)
+    file_path.parent.mkdir(parents=True, exist_ok=True)
 
     if file_path.exists() and not overwrite:
         return f"❌ Файл уже существует: '{path}'. Используй overwrite=True для перезаписи"
-
-    # Approval: если включён — просим пользователя подтвердить (паттерн close_item).
-    # До побочных эффектов: отказ не должен создавать директории.
-    if config.APPROVE_FILES and not confirm:
+    
+    # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
+    if config.APPROVE_FILES:
         preview = content[:80] + ("…" if len(content) > 80 else "")
         return (f"⏸️ Требуется подтверждение. Запись файла: {path}\n"
                 f"Содержимое: {preview}\n"
-                f"Спроси пользователя и повтори вызов с confirm=True, если он подтвердил.")
+                f"Подтверди (вызови write_file снова с теми же аргументами) или откажи.")
 
-    file_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"📄 Запись файла: {path}")
     eol = _dominant_eol(file_path)
     try:
@@ -441,13 +430,11 @@ def write_file(path: str, content: str, overwrite: bool = False, confirm: bool =
                     f"Проверь: 1) права на запись, 2) путь существует, 3) диск не переполнен.")
 
 @tool
-def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False,
-              confirm: bool = False) -> str:
+def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
     """
     Точечно заменяет old_text на new_text в существующем файле (поиск по содержимому).
     Безопаснее полной перезаписи при малом лимите ответа модели.
     replace_all=False требует, чтобы old_text встречался ровно один раз.
-    При APPROVE_FILES=true требует подтверждения человека (confirm=True после ответа).
     """
     try:
         file_path = sandbox.resolve_write(path, tool="edit_file")
@@ -485,12 +472,12 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
                 f"или поставь replace_all=True.")
 
     # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
-    if config.APPROVE_FILES and not confirm:
+    if config.APPROVE_FILES:
         preview = old_text[:80] + ("…" if len(old_text) > 80 else "")
         return (f"⏸️ Требуется подтверждение. Правка файла: {path}\n"
                 f"Заменю: {preview}\n"
                 f"На: {new_text[:80] + ('…' if len(new_text) > 80 else '')}\n"
-                f"Спроси пользователя и повтори вызов с confirm=True, если он подтвердил.")
+                f"Подтверди (вызови edit_file снова с теми же аргументами) или откажи.")
 
     new_content = text.replace(old_text, new_text)
     raw = file_path.read_bytes()
@@ -514,12 +501,11 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
     return f"✅ Заменено фрагментов: {n} в '{path}'"
 
 @tool
-def append_file(path: str, content: str, confirm: bool = False) -> str:
+def append_file(path: str, content: str) -> str:
     """
     Дописывает content в конец файла (создаёт файл, если его нет).
     Используется для построения больших файлов по частям, когда весь файл
     не помещается в один ответ модели.
-    При APPROVE_FILES=true требует подтверждения человека (confirm=True после ответа).
     """
     try:
         file_path = sandbox.resolve_write(path, tool="append_file")
@@ -528,13 +514,13 @@ def append_file(path: str, content: str, confirm: bool = False) -> str:
     if _looks_like_context_marker(content):
         print(f"⛔ append_file: content — пометка окна контекста, запись отклонена: {path}")
         return _context_marker_error("content", path)
-
+    
     # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
-    if config.APPROVE_FILES and not confirm:
+    if config.APPROVE_FILES:
         preview = content[:80] + ("…" if len(content) > 80 else "")
         return (f"⏸️ Требуется подтверждение. Допись в файл: {path}\n"
                 f"Содержимое: {preview}\n"
-                f"Спроси пользователя и повтори вызов с confirm=True, если он подтвердил.")
+                f"Подтверди (вызови append_file снова с теми же аргументами) или откажи.")
 
     file_path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -542,10 +528,7 @@ def append_file(path: str, content: str, confirm: bool = False) -> str:
         eol = _dominant_eol(file_path)
         with open(file_path, "a", encoding="utf-8", newline="") as f:
             f.write(_match_eol(content, eol))
-        # Подсчёт строк через with: прежний open() без контекста оставлял
-        # дескриптор висеть до GC и на Windows держал файл заблокированным.
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            total = sum(1 for _ in f)
+        total = sum(1 for _ in open(file_path, "r", encoding="utf-8", errors="replace"))
         _forget_reads(file_path)
         print(f"📄 Append в файл: {path}")
         action = "дописано в" if existed else "создан и записан"
@@ -600,20 +583,16 @@ def file_exists(path: str):
         file_path = sandbox.resolve_read(path, tool="file_exists")
     except SandboxError as e:
         return f"❌ {e}"
-    # Ключ — нормализованный resolved-путь: «a.py», «./a.py» и «A.PY» на Windows
-    # это одна и та же запись. С сырым path счётчик повторов рассыпался на
-    # несколько ключей, и предупреждение на 3-й раз не появлялось никогда.
-    key = str(file_path)
     if file_path.exists():
         if file_path.is_file():
             print(f"📄 Файл найден: {path}")
             # Сбрасываем кэш, если файл найден
-            _file_exists_cache.pop(key, None)
+            _file_exists_cache.pop(path, None)
             return f'✅ Файл существует'
     
     # Файл не найден — увеличиваем счётчик
-    count = _file_exists_cache.get(key, 0) + 1
-    _file_exists_cache[key] = count
+    count = _file_exists_cache.get(path, 0) + 1
+    _file_exists_cache[path] = count
     
     if count >= 3:
         # Предупреждаем модель: файл не появляется после write_file

@@ -781,22 +781,6 @@ def capacity_for(system_tokens: int, max_context: Optional[int] = None) -> int:
     return max(512, limit - system_tokens - config._ctx_safety)
 
 
-def effective_budget(system_tokens: int, factor: float = 1.0,
-                     max_context: Optional[int] = None) -> int:
-    """Бюджет вытеснения с поправкой калибровки, но не выше ёмкости диалога.
-
-    factor (BUDGET_FACTOR) симметричен: >1 поднимает бюджет при завышенной
-    оценке, <1 опускает при заниженной. Подъём ограничен capacity —
-    MAX_CONTEXT − система − запас: физическое окно модели. Без этого клампа
-    factor=1.5 давал бюджет больше окна, окно не сжималось, и первый запрос
-    гарантированно ловил context_length_exceeded (спасалась только аварийная
-    ступень 0.6/0.35 — лишний круг и потерянный запрос).
-    """
-    budget = int(budget_for(system_tokens, max_context) * max(0.1, float(factor)))
-    cap = capacity_for(system_tokens, max_context)
-    return max(512, min(budget, cap))
-
-
 # ===== ИНДИКАТОР ЗАПОЛНЕНИЯ ОКНА =====
 
 def fill_percent(used: int, limit: int) -> int:

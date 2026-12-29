@@ -59,15 +59,10 @@ _NOT_CODE_EXT = {
     ".lock", ".sum", ".mod", ".svg", ".png", ".jpg", ".jpeg", ".gif",
 }
 
-# Узлы AST, означающие вызов функции/метода, в порядке встречаемости по языкам:
-# python — call; js/ts/go/rust — call_expression; c# — invocation_expression;
-# java — method_invocation; php — function_call_expression/member_call_expression;
-# конструкторы — object_creation_expression (c#/java/php), new_expression (js/ts).
-# Проверялось разбором образцов на реальных грамматиках tree-sitter.
+# Узлы AST, означающие вызов функции/метода, в порядке встречаемости по языкам.
 _CALL_NODES = {
     "call", "call_expression", "invocation_expression", "method_invocation",
-    "function_call_expression", "member_call_expression",
-    "object_creation_expression", "new_expression",
+    "function_call", "object_creation_expression", "new_expression",
 }
 # Поля, где tree-sitter держит вызываемое выражение.
 _CALL_FIELDS = ("function", "name", "expression", "constructor")
@@ -114,11 +109,7 @@ def detect_language(path) -> Optional[str]:
         if lang:
             return lang
     except Exception:
-        # Пакет не установлен (или не потянул грамматику): без этой ветки карта
-        # пустела молча — detect_language возвращал None для всех файлов.
         pass
-    # Фолбэк по расширению: таблица LANG_BY_EXT существует именно для этого случая.
-    return LANG_BY_EXT.get(suffix)
 
 
 # --- Разбор одного файла -----------------------------------------------------
@@ -187,9 +178,7 @@ def _extract_calls(lang: str, source: bytes, max_calls: int = 400) -> List[str]:
     stack = [tree.root_node]
     while stack and len(names) < max_calls:
         node = stack.pop()
-        # Конструкторы (new_expression/object_creation_expression) — тоже вызов:
-        # `_call_target_name` берёт имя из поля constructor, ребро ведёт к классу.
-        if node.type in _CALL_NODES:
+        if node.type in _CALL_NODES and node.type not in ("object_creation_expression", "new_expression"):
             name = _call_target_name(node, source)
             if name and name not in seen and name not in _BUILTIN_CALLS:
                 seen.add(name)
@@ -197,6 +186,8 @@ def _extract_calls(lang: str, source: bytes, max_calls: int = 400) -> List[str]:
         if node.children:
             stack.extend(node.children)
     return names
+
+    return LANG_BY_EXT.get(suffix)
 
 
 def supported(path) -> bool:
@@ -361,21 +352,12 @@ def build(root=None, max_depth: int = 0, max_files: int = 0,
         files[rel] = extract_file(file_path, rel, with_calls=with_calls)
         parsed += 1
 
-    # Пустой результат обхода не должен затирать непустой кэш: иначе временная
-    # деградация (нет пакета грамматик, пустой корень, сбой диска) молча
-    # уничтожала бы карту, собранную ранее.
-    wiped = False
-    if files or not cache.get("files"):
-        cache["files"] = files
-        _save_cache(cache)
-    else:
-        wiped = True
-        files = cache["files"]
+    cache["files"] = files
+    _save_cache(cache)
     return {
         "root": str(root),
         "files": files,
         "stats": {"files": len(files), "parsed": parsed, "cached": reused,
-                  "wiped": int(wiped),
                   "seconds": round(time.time() - t0, 2)},
     }
 

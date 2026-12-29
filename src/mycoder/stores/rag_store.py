@@ -32,59 +32,6 @@ class RAGStore:
     def _content_id(kind: str, text: str) -> str:
         """Стабильный ID записи: одинаковый текст -> одинаковый ID"""
         return hashlib.sha1(f"{kind}\n{text.strip()}".encode("utf-8", errors="replace")).hexdigest()
-
-    @staticmethod
-    def _chunk_text(text: str, limit: int) -> List[str]:
-        """Режет длинный текст на куски не длиннее limit (по границам строк).
-
-        Регресс: раньше стояло `content[:2000]` — всё, что было ниже 2000-го
-        символа (итог теста, вывод diff, кусок диалога), в память не попадало
-        вовсе и молча терялось.
-        """
-        text = (text or "").strip()
-        if not text:
-            return []
-        if len(text) <= limit:
-            return [text]
-        parts: List[str] = []
-        buf = ""
-        for line in text.splitlines(keepends=True):
-            if len(line) > limit:            # одна гигантская строка — дорезаем по символам
-                if buf:
-                    parts.append(buf)
-                    buf = ""
-                parts.extend(line[i:i + limit] for i in range(0, len(line), limit))
-                continue
-            if len(buf) + len(line) > limit:
-                parts.append(buf)
-                buf = line
-            else:
-                buf += line
-        if buf:
-            parts.append(buf)
-        return [p for p in (x.strip("\n") for x in parts) if p]
-
-    @staticmethod
-    def _excerpt(text: str, limit: int) -> str:
-        """Кусок текста с явной меткой обрезки.
-
-        Модель должна видеть, что данных меньше, чем в источнике: без отметки
-        обрубленный вывод читается как полный ответ поиска.
-        """
-        text = text or ""
-        if len(text) <= limit:
-            return text
-        return (text[:limit].rstrip()
-                + f"\n… [обрезано: пропущено {len(text) - limit} симв. — "
-                  f"полный текст в индексе, ищи по source/дате]")
-
-    @staticmethod
-    def _part_note(metadata: dict) -> str:
-        """«часть 2/5» для записей, нарезанных при сохранении."""
-        total = int((metadata or {}).get("chunks", 1) or 1)
-        if total <= 1:
-            return ""
-        return f" [часть {(metadata or {}).get('chunk', 1)}/{total}]"
     
     def _memory_exists(self, doc_id: str) -> bool:
         """Есть ли запись в памяти (сначала быстрый кэш процесса, затем Chroma)"""
@@ -400,8 +347,7 @@ class RAGStore:
             return "Ничего не найдено в коде"
         
         return "\n\n".join([
-            f"[FILE] {d.metadata.get('source', '?')}{self._part_note(d.metadata)}:\n"
-            f"{self._excerpt(d.page_content, 500)}"
+            f"[FILE] {d.metadata.get('source', '?')}:\n{d.page_content[:500]}"
             for d in docs
         ])    
     
@@ -410,7 +356,7 @@ class RAGStore:
     
 
     def add_message(self, msg, importance: float = 0.5):
-        """Добавляет сообщение в историю (длинное — частями, а не обрезком)."""
+        """Добавляет сообщение в историю"""
         if not self._initialized:
             self._init_stores()
         
@@ -421,73 +367,46 @@ class RAGStore:
         from langchain_core.messages import HumanMessage
         role = 'user' if isinstance(msg, HumanMessage) else 'assistant'
         
-        # Дедупликация — по всему сообщению, нарезка — по chunk-лимитам:
-        # раньше content[:2000] отрезал хвост без следа.
-        base_id = self._content_id(f"message:{role}", content)
-        if self._memory_exists(base_id):
+        text = content[:2000]
+        doc_id = self._content_id(f"message:{role}", text)
+        if self._memory_exists(doc_id):
             return  # дубль - уже сохранено
-
-        pieces = self._chunk_text(content, 2000)
-        if not pieces:
-            return
-        docs, ids = [], []
-        stamp = time.time()
-        for i, piece in enumerate(pieces, start=1):
-            docs.append(Document(
-                page_content=piece,
-                metadata={
-                    'type': 'message',
-                    'role': role,
-                    'importance': importance,
-                    'timestamp': stamp,
-                    'is_decision': importance > 0.7,
-                    'chunk': i,
-                    'chunks': len(pieces),
-                    'group': base_id,
-                }
-            ))
-            ids.append(base_id if len(pieces) == 1 else f"{base_id}-{i}")
-
-        self.memory_store.add_documents(docs, ids=ids)
-        # Помечаем группу сохранённой: повтор того же сообщения не нарезается заново
-        self._memory_ids.add(base_id)
-        self._memory_ids.update(ids)
+        
+        doc = Document(
+            page_content=text,
+            metadata={
+                'type': 'message',
+                'role': role,
+                'importance': importance,
+                'timestamp': time.time(),
+                'is_decision': importance > 0.7
+            }
+        )
+        
+        self.memory_store.add_documents([doc], ids=[doc_id])
+        self._memory_ids.add(doc_id)
     
     def add_decision(self, text: str):
-        """Добавляет важное решение (одинаковые решения не дублируются)."""
+        """Добавляет важное решение (одинаковые решения не дублируются)"""
         if not self._initialized:
             self._init_stores()
         
-        body = (text or "").strip()
-        if not body:
-            return
-        base_id = self._content_id("decision", body)
-        if self._memory_exists(base_id):
+        text = f"[DECISION] {text[:1000]}"
+        doc_id = self._content_id("decision", text)
+        if self._memory_exists(doc_id):
             return  # дубль - уже сохранено
-
-        docs, ids = [], []
-        stamp = time.time()
-        pieces = self._chunk_text(body, 1000)
-        # [DECISION] входит в первый кусок, а не отрезает 1000 символов целиком
-        for i, piece in enumerate(pieces, start=1):
-            docs.append(Document(
-                page_content=(f"[DECISION] {piece}" if i == 1 else piece),
-                metadata={
-                    'type': 'decision',
-                    'importance': 1.0,
-                    'timestamp': stamp,
-                    'is_decision': True,
-                    'chunk': i,
-                    'chunks': len(pieces),
-                    'group': base_id,
-                    'source': 'decision',
-                }
-            ))
-            ids.append(base_id if i == 1 else f"{base_id}-{i}")
-
-        self.memory_store.add_documents(docs, ids=ids)
-        self._memory_ids.add(base_id)
-        self._memory_ids.update(ids)
+        
+        doc = Document(
+            page_content=text,
+            metadata={
+                'type': 'decision',
+                'importance': 1.0,
+                'timestamp': time.time(),
+                'is_decision': True
+            }
+        )
+        self.memory_store.add_documents([doc], ids=[doc_id])
+        self._memory_ids.add(doc_id)
     
     def search_memory(self, query: str, k: int = 10) -> str:
         """Поиск по истории диалога"""
@@ -502,10 +421,7 @@ class RAGStore:
         for doc in docs:
             role = doc.metadata.get('role', '?')
             prefix = '[USER]' if role == 'user' else '[AI]'
-            stamp = doc.metadata.get('timestamp')
-            when = f" {datetime.fromtimestamp(stamp).strftime('%d.%m %H:%M')}" if stamp else ""
-            results.append(f"{prefix}{when}{self._part_note(doc.metadata)} "
-                           f"{self._excerpt(doc.page_content, 300)}")
+            results.append(f"{prefix} {doc.page_content[:300]}")
         
         return "\n\n".join(results)
     
@@ -535,7 +451,7 @@ class RAGStore:
         docs.sort(key=lambda d: d.metadata.get('timestamp', 0), reverse=True)
         
         return "\n".join([
-            f"{self._excerpt(doc.page_content, 300)}{self._part_note(doc.metadata)}"
+            f"{doc.page_content[:300]}"
             for doc in docs[:limit]
         ])
     
@@ -551,16 +467,14 @@ class RAGStore:
         
         if code_docs:
             parts.append("[CODE]\n" + "\n".join([
-                f"  {d.metadata.get('source', '?')}{self._part_note(d.metadata)}: "
-                f"{self._excerpt(d.page_content, 200)}"
+                f"  {d.metadata.get('source', '?')}: {d.page_content[:200]}"
                 for d in code_docs
             ]))
         
         if mem_docs:
             parts.append("[HISTORY]\n" + "\n".join([
-                f"  [{m.metadata.get('role', '?')}]{self._part_note(m.metadata)} "
-                f"{self._excerpt(m.page_content, 200)}"
-                for m in mem_docs
+                f"  {d.page_content[:200]}"
+                for d in mem_docs
             ]))
         
         return "\n\n".join(parts) if parts else "Ничего не найдено"

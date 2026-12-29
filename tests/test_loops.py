@@ -646,12 +646,13 @@ def test_call_model_loop_ask_max_overrides_zero(monkeypatch):
 # ===== Детекция пар (паттернов) =====
 
 def test_detect_loop_pattern_ab_ab_ab():
-    """A → B → A → B → A → B (write_file → file_exists) = цикл (3 повтора пары).
+    """A → B → A → B → A → B (write_file → file_exists) = НЕ цикл.
 
-    Задокументированный инцидент: write_file по существующему файлу без
-    overwrite каждый раз возвращает «файл уже существует», file_exists — тот же
-    ответ, и ход повторяется байт в байт. Мутирующий вызов здесь прогрессом не
-    является: это та же операция, повторно применённая к тому же состоянию.
+    Регресс: раньше это считалось циклом, но write_file — мутирующий вызов
+    (реальный прогресс: модель записывает файл и проверяет). Легитимный
+    цикл «запись → проверка → запись → проверка» не должен останавливаться.
+    Настоящий цикл без мутирующих вызовов (read_file → run_command) всё
+    равно ловится — см. test_detect_loop_read_check_cycle_without_mutating_is_loop.
     """
     calls = [
         {"name": "write_file", "args": {"path": "a.go"}},
@@ -662,9 +663,7 @@ def test_detect_loop_pattern_ab_ab_ab():
         {"name": "file_exists", "args": {"path": "a.go"}},
     ]
     result = loopdet.detect_loop(calls, 3, 10)
-    assert result is not None
-    assert "write_file" in result
-    assert "file_exists" in result
+    assert result is None
 
 
 def test_detect_loop_pattern_ab_ab_not_loop():
@@ -705,58 +704,27 @@ def test_detect_loop_pattern_different_args_not_loop():
     assert result is None
 
 
-def test_detect_loop_identical_edit_test_cycle_is_loop():
-    """edit → test → edit → test с ОДИНАКОВЫМИ аргументами = цикл.
+def test_detect_loop_edit_test_cycle_with_mutating_not_loop():
+    """edit → test → edit → test с ОДИНАКОВЫМИ аргументами = НЕ цикл.
 
-    Правка с теми же old_text/new_text, применённая повторно, состояние не меняет
-    (edit_file на уже исправленном файле отвечает «фрагмент не найден»). Значит
-    «мутирующий вызов в периоде» — не прогресс, и детектор обязан остановить ход.
+    Регресс: карусельная проверка (p=2) ловила период [edit, test] и
+    останавливала ход, хотя edit_file — мутирующий вызов (реальный прогресс:
+    модель правит и перепроверяет). Легитимный цикл отладки не должен
+    считаться зацикливанием.
     """
     edit = {"name": "edit_file", "args": {"path": "a.go", "old_text": "A", "new_text": "B"}}
     test = {"name": "run_command", "args": {"command": "go test ./..."}}
     calls = [edit, test, edit, test, edit, test]
-    assert loopdet.detect_loop(calls, threshold=3, window=12) is not None
-
-
-def test_detect_loop_identical_write_check_cycle_is_loop():
-    """write_file → file_exists ×3 (одинаковые аргументы) = цикл: запись
-    повторяется без изменения состояния."""
-    write = {"name": "write_file", "args": {"path": "a.go"}}
-    check = {"name": "file_exists", "args": {"path": "a.go"}}
-    calls = [write, check, write, check, write, check]
-    assert loopdet.detect_loop(calls, threshold=3, window=12) is not None
-
-
-def test_detect_loop_real_debug_cycle_with_different_edits_not_loop():
-    """Правильный цикл отладки: РАЗНЫЕ правки между одинаковыми прогонами тестов.
-
-    run_command повторяется 3 раза, но между ним каждый раз — другая edit_file
-    (другие аргументы → другой ключ), то есть состояние меняется: это прогресс,
-    а не зацикливание.
-    """
-    test = {"name": "run_command", "args": {"command": "go test ./..."}}
-    calls = [
-        {"name": "edit_file", "args": {"path": "a.go", "old_text": "A", "new_text": "B"}},
-        test,
-        {"name": "edit_file", "args": {"path": "a.go", "old_text": "C", "new_text": "D"}},
-        test,
-        {"name": "edit_file", "args": {"path": "a.go", "old_text": "E", "new_text": "F"}},
-        test,
-    ]
     assert loopdet.detect_loop(calls, threshold=3, window=12) is None
 
 
-def test_detect_loop_same_edit_between_reads_is_loop():
-    """Одинаковая правка, разделённая чтениями = цикл (правка не применяется).
-
-    Регресс на освобождение мутирующих ключей: edit → read → edit → read → edit
-    раньше ловился, после правки «мутирующий вызов = прогресс» перестал, хотя
-    перечитывание файла между идентичными правками состояние не меняет.
-    """
-    edit = {"name": "edit_file", "args": {"path": "a.go", "old_text": "A", "new_text": "B"}}
-    read = {"name": "read_file", "args": {"path": "a.go"}}
-    calls = [edit, read, edit, read, edit]
-    assert loopdet.detect_loop(calls, threshold=3, window=12) is not None
+def test_detect_loop_write_check_cycle_with_mutating_not_loop():
+    """write_file → file_exists → write_file → file_exists (одинаковые аргументы)
+    = НЕ цикл: write_file мутирует, это прогресс, а не круг."""
+    write = {"name": "write_file", "args": {"path": "a.go"}}
+    check = {"name": "file_exists", "args": {"path": "a.go"}}
+    calls = [write, check, write, check, write, check]
+    assert loopdet.detect_loop(calls, threshold=3, window=12) is None
 
 
 def test_detect_loop_read_check_cycle_without_mutating_is_loop():

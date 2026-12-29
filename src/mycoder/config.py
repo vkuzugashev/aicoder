@@ -24,16 +24,6 @@ def _data_dir_before_env() -> Path:
     return _work_dir_before_env() / ".mycoder"
 
 
-def _env_key(candidate: Path) -> str:
-    """Ключ файла .env для дедупликации: один и тот же файл, записанный разными
-    путями (DATA_DIR и WORK_DIR/.mycoder совпадают, 8.3-имена, симлинки),
-    не должен применяться дважды."""
-    try:
-        return str(Path(candidate).resolve()).casefold()
-    except OSError:
-        return str(candidate).casefold()
-
-
 def load_env_files(package_env: Path, data_dir: Path, work_dir: Path) -> list:
     """
     Загружает .env в порядке приоритета: пакет (база) -> окружение -> проект.
@@ -42,17 +32,12 @@ def load_env_files(package_env: Path, data_dir: Path, work_dir: Path) -> list:
     приоритета (первый — определяющий).
     """
     applied = []
-    seen = set()
     if package_env.is_file():
         load_dotenv(package_env)
-        seen.add(_env_key(package_env))
-    for candidate in (data_dir / ".env", work_dir / ".mycoder" / ".env"):
-        key = _env_key(candidate)
-        if key in seen or not candidate.is_file():
-            continue
-        seen.add(key)
-        load_dotenv(candidate, override=True)
-        applied.append(candidate)
+    for candidate in dict.fromkeys([data_dir / ".env", work_dir / ".mycoder" / ".env"]):
+        if candidate.is_file():
+            load_dotenv(candidate, override=True)
+            applied.append(candidate)
     return applied + ([package_env] if package_env.is_file() else [])
 
 

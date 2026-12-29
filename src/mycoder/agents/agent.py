@@ -544,10 +544,9 @@ async def call_model(state: AgentState) -> dict:
     system_msg = SystemMessage(content=_build_system_context())
     system_tokens = ctx.count_tokens([system_msg])
     # Ёмкость диалога — база порога COMPACT_START_PERCENT (без резерва под ответ
-    # и без BUDGET_FACTOR). Бюджет — жёсткий потолок вытеснения (с ними обоими),
-    # но не выше ёмкости: калибровка не должна выводить запрос за окно модели.
+    # и без BUDGET_FACTOR). Бюджет — жёсткий потолок вытеснения (с ними обоими).
     capacity = ctx.capacity_for(system_tokens)
-    budget = ctx.effective_budget(system_tokens, BUDGET_FACTOR)
+    budget = int(ctx.budget_for(system_tokens) * BUDGET_FACTOR)
     minimal = _compose_window(messages, system_msg, budget, system_tokens, capacity)
 
     logger.info(f"Context: {len(messages)}->{CTX_INFO['kept']} messages, "
@@ -586,7 +585,7 @@ async def call_model(state: AgentState) -> dict:
             if limit and limit < config.MAX_CONTEXT:
                 config.MAX_CONTEXT = limit
                 capacity = ctx.capacity_for(system_tokens)
-                budget = ctx.effective_budget(system_tokens, BUDGET_FACTOR)
+                budget = int(ctx.budget_for(system_tokens) * BUDGET_FACTOR)
             logger.warning(f"Context overflow (factor {factor}): {type(e).__name__}: {str(e)[:200]}")
     if response is None:
         logger.error(f"Model call failed: {type(last_error).__name__}: {last_error}", exc_info=True)

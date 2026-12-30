@@ -651,21 +651,30 @@ def _sanitize(window: List[BaseMessage], protected: Any = None) -> List[BaseMess
 def repair_missing_tool_results(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]:
     """
     Гарантирует инвариант OpenAI-совместимого API: у каждого assistant tool_call
-    есть парный результат (ToolMessage). Страховка от 422 «every assistant function
-    call must have a result in history» — чинит историю прямо перед отправкой.
+    есть парный результат, СТОЯЩИЙ ПОСЛЕ этого вызова. Страховка от 422 «every
+    assistant function call must have a result in history» — чинит историю прямо
+    перед отправкой.
 
     - выкидывает не-сообщения;
     - у AIMessage убирает tool_calls без id (их нельзя связать с результатом);
-    - на каждый оставшийся вызов без результата дописывает ToolMessage-заглушку
-      «прервано выполнение» сразу после сообщения.
+    - на каждый вызов, для которого ПОСЛЕ него нет свободного ToolMessage с тем же
+      id (нет вовсе, стоит раньше, или id уже «использован» предыдущим дублем),
+      дописывает ToolMessage-заглушку «прервано выполнение» сразу после вызова.
+
+    Позиционная проверка важна: GigaChat сопоставляет результат с вызовом по
+    порядку в истории, поэтому множество id без учёта позиции (старая версия)
+    оставляло «ответ» до вызова или дубликат id без результата — и снова 422.
 
     Возвращает (исправленный список, число добавленных заглушек).
     """
-    answered = {m.tool_call_id for m in messages
-                if isinstance(m, ToolMessage) and getattr(m, "tool_call_id", None)}
+    result_positions: dict = {}
+    for i, m in enumerate(messages):
+        if isinstance(m, ToolMessage) and getattr(m, "tool_call_id", None):
+            result_positions.setdefault(m.tool_call_id, []).append(i)
+    used = set()  # позиции ToolMessage, уже сопоставленные с вызовом
     out: List[BaseMessage] = []
     added = 0
-    for m in messages:
+    for i, m in enumerate(messages):
         if not isinstance(m, BaseMessage):
             continue
         if isinstance(m, AIMessage) and (getattr(m, "tool_calls", None) or []):
@@ -673,22 +682,46 @@ def repair_missing_tool_results(messages: List[BaseMessage]) -> Tuple[List[BaseM
             for tc in m.tool_calls:
                 tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
                 if tid:
-                    clean_calls.append(tc)
+                    clean_calls.append((tc, tid))
             if len(clean_calls) != len(m.tool_calls):
-                m = m.model_copy(update={"tool_calls": clean_calls})
+                m = m.model_copy(update={"tool_calls": [tc for tc, _ in clean_calls]})
             out.append(m)
-            for tc in clean_calls:
-                tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
-                if tid and tid not in answered:
-                    answered.add(tid)
-                    name = (tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")) or ""
-                    out.append(ToolMessage(
-                        content="⚠️ Прервано выполнение: результат не получен",
-                        tool_call_id=tid, name=name))
-                    added += 1
+            stubs = []
+            for tc, tid in clean_calls:
+                pos = next((p for p in result_positions.get(tid, [])
+                            if p > i and p not in used), None)
+                if pos is not None:
+                    used.add(pos)
+                    continue
+                name = (tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")) or ""
+                stubs.append(ToolMessage(
+                    content="⚠️ Прервано выполнение: результат не получен",
+                    tool_call_id=tid, name=name))
+                added += 1
+            out.extend(stubs)
             continue
         out.append(m)
     return out, added
+
+
+def strip_all_tool_calls(messages: List[BaseMessage]) -> List[BaseMessage]:
+    """
+    Жёсткое восстановление от 422: снимает tool_calls у всех AIMessage (сообщение
+    становится обычным текстом — результат ему не нужен) и убирает ToolMessage
+    (без родителя они сами невалидны). Теряет структуру вызовов, но оживляет
+    мёртвый тред. Применяется только как последняя попытка после неудачного ремонта.
+    """
+    out: List[BaseMessage] = []
+    for m in messages:
+        if not isinstance(m, BaseMessage):
+            continue
+        if isinstance(m, ToolMessage):
+            continue
+        if isinstance(m, AIMessage) and (getattr(m, "tool_calls", None) or []):
+            out.append(m.model_copy(update={"tool_calls": [], "invalid_tool_calls": []}))
+            continue
+        out.append(m)
+    return out
 
 
 def fit_window(messages: Sequence[BaseMessage], budget: int,

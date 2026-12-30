@@ -826,22 +826,31 @@ async def _invoke_model(messages: list):
     заглушками результатов и запрос повторяется один раз (самовосстановление
     отравленного треда без сброса).
     """
-    state = {"repaired": False, "messages": list(messages)}
+    state = {"stage": 0, "messages": list(messages)}
 
     async def _call():
-        try:
-            return await model.ainvoke(state["messages"])
-        except Exception as e:
-            if not state["repaired"] and _is_result_pairing_error(e):
-                fixed, added = ctx.repair_missing_tool_results(state["messages"])
-                if added:
-                    state["messages"] = fixed
-                    state["repaired"] = True
+        while True:
+            try:
+                return await model.ainvoke(state["messages"])
+            except Exception as e:
+                if not _is_result_pairing_error(e):
+                    raise
+                if state["stage"] == 0:
+                    state["stage"] = 1
+                    fixed, added = ctx.repair_missing_tool_results(state["messages"])
                     print(f"[REPAIR] 422: закрыто незавершённых tool-вызовов: {added}",
                           flush=True)
-                    logger.warning(f"Repaired {added} orphaned tool_call(s) after 422")
-                    return await model.ainvoke(state["messages"])
-            raise
+                    logger.warning(f"422 pairing: repaired {added} orphaned tool_call(s)")
+                    state["messages"] = fixed
+                    continue
+                if state["stage"] == 1:
+                    state["stage"] = 2
+                    state["messages"] = ctx.strip_all_tool_calls(state["messages"])
+                    print("[REPAIR] 422: сняты ВСЕ tool_calls из истории "
+                          "(жёсткое восстановление треда)", flush=True)
+                    logger.warning("422 pairing: stripped all tool_calls (hard recovery)")
+                    continue
+                raise
 
     if config.MAX_RETRIES <= 0:
         return await _call()

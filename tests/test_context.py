@@ -1056,3 +1056,66 @@ def test_invoke_model_repairs_on_422_then_succeeds(monkeypatch):
     second = seen["calls"][1]
     assert any(isinstance(m, ToolMessage) and m.tool_call_id == "x1" for m in second), \
         "повторный запрос содержит закрытый результат"
+
+
+def test_repair_positional_result_before_call_gets_stub():
+    """Результат стоит ДО вызова (порядок сломан) — после вызова нужна заглушка."""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    early = ToolMessage(content="ok", tool_call_id="d1")  # не после вызова
+    ai = AIMessage(content="", tool_calls=[
+        {"name": "read_file", "args": {}, "id": "d1", "type": "tool_call"}])
+    out, added = ctx.repair_missing_tool_results([HumanMessage(content="q"), early, ai])
+    assert added == 1, "результат до вызова не считается — добавляем заглушку после"
+    ai_idx = next(i for i, m in enumerate(out) if m is ai)
+    assert isinstance(out[ai_idx + 1], ToolMessage) and out[ai_idx + 1].tool_call_id == "d1"
+
+
+def test_repair_duplicate_id_second_call_gets_stub():
+    """Один id в двух AIMessage: один результат закрывает только первую — вторая сирота."""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    ai1 = AIMessage(content="", tool_calls=[
+        {"name": "read_file", "args": {}, "id": "dup", "type": "tool_call"}])
+    res = ToolMessage(content="ok", tool_call_id="dup")
+    ai2 = AIMessage(content="", tool_calls=[
+        {"name": "read_file", "args": {}, "id": "dup", "type": "tool_call"}])
+    out, added = ctx.repair_missing_tool_results([HumanMessage(content="q"), ai1, res, ai2])
+    assert added == 1, "второй вызов с тем же id остаётся без результата после себя"
+    ai2_idx = next(i for i, m in enumerate(out) if m is ai2)
+    assert isinstance(out[ai2_idx + 1], ToolMessage) and out[ai2_idx + 1].tool_call_id == "dup"
+
+
+def test_strip_all_tool_calls():
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    ai = AIMessage(content="текст", tool_calls=[
+        {"name": "read_file", "args": {}, "id": "c1", "type": "tool_call"}])
+    tool = ToolMessage(content="ok", tool_call_id="c1")
+    out = ctx.strip_all_tool_calls([HumanMessage(content="q"), ai, tool])
+    assert not any(isinstance(m, ToolMessage) for m in out), "ToolMessage без родителя убраны"
+    kept_ai = [m for m in out if isinstance(m, AIMessage)][0]
+    assert kept_ai.tool_calls == [] and "текст" in kept_ai.content
+
+
+def test_invoke_model_hard_recovers_by_stripping(monkeypatch):
+    """Ремонт заглушками не помог (снова 422) → снимаем все tool_calls → успех."""
+    seen = {"calls": [], "n": 0}
+
+    async def fake_ainvoke(messages):
+        seen["n"] += 1
+        seen["calls"].append(list(messages))
+        if seen["n"] <= 2:
+            raise _FakeStatusError(422, "Error code: 422 - INVALID_PARAMS: every assistant "
+                                        "function call must have a result in history")
+        return "OK"
+
+    monkeypatch.setattr(agent_mod, "model", type("M", (), {"ainvoke": staticmethod(fake_ainvoke)}))
+    monkeypatch.setattr(config, "MAX_RETRIES", 6)
+
+    # Консистентное по множеству, но API всё равно reject'ит — ремонт даёт added==0
+    ai = AIMessage(content="", tool_calls=[
+        {"name": "read_file", "args": {}, "id": "c1", "type": "tool_call"}])
+    tool = ToolMessage(content="ok", tool_call_id="c1")
+    result = _run(agent_mod._invoke_model([HumanMessage(content="q"), ai, tool]))
+    assert result == "OK"
+    assert seen["n"] == 3, "исходный + после ремонта + после strip"
+    third = seen["calls"][2]
+    assert not any(isinstance(m, ToolMessage) for m in third), "жёсткий fallback убрал структуру"

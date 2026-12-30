@@ -454,6 +454,28 @@ def test_call_model_no_loop_detect_disabled(monkeypatch):
     assert len(result["messages"]) == 1
 
 
+def test_call_model_self_heals_orphan_history(monkeypatch):
+    """Осиротевший assistant tool_call в истории закрывается заглушкой и попадает в состояние."""
+    import asyncio
+    monkeypatch.setattr(config, "LOOP_DETECT", False)
+    monkeypatch.setattr(config, "AUTO_CONTINUE", False)
+    response = AIMessage(content="Привет!", tool_calls=[])
+    _setup_call_model(monkeypatch, response)
+
+    history = [
+        HumanMessage(content="сделай"),
+        _ai_with_calls({"name": "read_file", "args": {"path": "a.go"}, "id": "orphan"}),
+        # результата для "orphan" нет — это и есть источник 422
+    ]
+    result = asyncio.new_event_loop().run_until_complete(
+        agent_mod.call_model({"messages": history, "continues": 0, "loop_nudged": 0}))
+
+    stubs = [m for m in result["messages"]
+             if isinstance(m, ToolMessage) and m.tool_call_id == "orphan"]
+    assert len(stubs) == 1, "незакрытый вызов залечивается заглушкой в состоянии"
+    assert result["messages"][-1] is response, "ответ модели — последнее сообщение"
+
+
 # ===== LOOP_ASK: вопрос модели до остановки =====
 
 def _loop_answer(text, tool_calls=None):

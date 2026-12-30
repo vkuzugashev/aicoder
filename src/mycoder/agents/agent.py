@@ -524,11 +524,15 @@ def _loop_guard(state: AgentState, response: AIMessage, calls: list, key: str):
     is_reread = str(key or "").startswith("reread:")
     count = _reread_count(calls, key) if is_reread else _loop_count(calls, key)
     nudged = state.get("loop_nudged", 0) or 0
+    # response — AIMessage с незакрытыми tool_calls (зацикленный вызов мы НЕ исполняем).
+    # Оставляем их висящими — следующий ход получит 422, поэтому закрываем заглушками
+    # сразу; healed_response = [response, ...stub ToolMessage].
+    healed_response, _ = ctx.repair_missing_tool_results([response])
     if nudged == 0:
         logger.warning(f"Loop detected (#{count}x): {key} — подталкивание")
         text = (loopdet.reread_nudge(key, count) if is_reread
                 else loopdet.loop_nudge(key, count))
-        return {"messages": [response, HumanMessage(content=text)], "loop_nudged": 1}
+        return {"messages": healed_response + [HumanMessage(content=text)], "loop_nudged": 1}
     # Повторное зацикливание: сначала спрашиваем модель (LOOP=YES/NO),
     # ответ решает — стоп или продолжение; вопроса не больше одного за ход
     # и не больше LOOP_MAX_OVERRIDES отклонений. Затем — graceful stop.
@@ -539,7 +543,7 @@ def _loop_guard(state: AgentState, response: AIMessage, calls: list, key: str):
         logger.warning(f"Loop persists (#{count}x): {key} — спрашиваю модель")
         say(f"   ⚠️ Зацикливание ({count}x): `{key[:80]}` — спрашиваю модель (LOOP=YES/NO)...")
         ask = HumanMessage(content=loopdet.loop_ask_note(key, count))
-        return {"messages": [response, ask], "loop_asked": 1, "loop_key": key}
+        return {"messages": healed_response + [ask], "loop_asked": 1, "loop_key": key}
     # Graceful stop: вопрос выключен/исчерпан или отклонения исчерпаны
     logger.warning(f"Loop persists (#{count}x): {key} — graceful stop")
     what = (f"файл `{str(key).split(':', 1)[-1]}` перечитывался {count} раз без правок"
@@ -549,12 +553,22 @@ def _loop_guard(state: AgentState, response: AIMessage, calls: list, key: str):
         f"Не буду повторять. Сделанное в этом ходе сохранено. "
         f"Продолжи с другого подхода или уточни задачу."
     ))
-    return {"messages": [response, stop_msg]}
+    return {"messages": healed_response + [stop_msg]}
 
 
 async def call_model(state: AgentState) -> dict:
     """Вызов модели: системный блок + окно диалога, вписанное в бюджет контекста"""
     messages = list(state["messages"])
+    # Позиционный ремонт истории ДО сборки окна: закрываем незавершённые
+    # assistant tool_calls (результат стоит не после вызова / дубль id) — иначе
+    # GigaChat отвечает 422 «every assistant function call must have a result».
+    # Добавленные заглушки (_healed) ниже дописываются в состояние, чтобы тред
+    # залечился один раз.
+    _orig = messages
+    messages, _ = ctx.repair_missing_tool_results(messages)
+    _orig_ids = {id(m) for m in _orig}
+    _healed = [m for m in messages
+               if isinstance(m, ToolMessage) and id(m) not in _orig_ids]
 
     system_msg = SystemMessage(content=_build_system_context())
     system_tokens = ctx.count_tokens([system_msg])
@@ -604,7 +618,7 @@ async def call_model(state: AgentState) -> dict:
             logger.warning(f"Context overflow (factor {factor}): {type(e).__name__}: {str(e)[:200]}")
     if response is None:
         logger.error(f"Model call failed: {type(last_error).__name__}: {last_error}", exc_info=True)
-        return {"messages": [AIMessage(content=f"ERROR: {type(last_error).__name__}: {str(last_error)[:300]}")]}
+        return {"messages": _healed + [AIMessage(content=f"ERROR: {type(last_error).__name__}: {str(last_error)[:300]}")]}
 
     # Фактический размер запроса из ответа API точнее нашей оценки — дальше показываем его
     usage = getattr(response, "usage_metadata", None) or {}
@@ -699,7 +713,7 @@ async def call_model(state: AgentState) -> dict:
                 if guard is not None:
                     return guard
 
-    return {"messages": [response]}
+    return {"messages": _healed + [response]}
 
 # ===== ПОВТОРНЫЕ ПОПЫТКИ ВЫЗОВА МОДЕЛИ =====
 # 429 (rate limit) и 5xx — временные сбои провайдера: повторять.

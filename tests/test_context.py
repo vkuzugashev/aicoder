@@ -961,3 +961,98 @@ def test_describe_fill_percent_from_estimate_not_real():
     assert f"[CTX {expected_pct}%]" in line, line
     assert "[CTX 0%]" not in line, "0% от real=489 не должно появляться"
     assert "API 489" in line, "факт API показывается справочно, отдельно от процента"
+
+
+# ===== _sanitize: сироты tool_calls и пустые id (источник 422) =====
+
+def test_sanitize_drops_ai_with_empty_tool_call_id():
+    from langchain_core.messages import AIMessage, HumanMessage
+    ai = AIMessage(content="", tool_calls=[
+        {"name": "read_file", "args": {"path": "a"}, "id": None, "type": "tool_call"}])
+    out = ctx._sanitize([HumanMessage(content="q"), ai])
+    assert all(m is not ai for m in out), "AIMessage с вызовом без id должен уходить (иначе API 422)"
+
+
+def test_sanitize_drops_toolmessage_without_id():
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    ai = AIMessage(content="", tool_calls=[
+        {"name": "read_file", "args": {}, "id": "c1", "type": "tool_call"}])
+    tool = ToolMessage(content="ok", tool_call_id="")  # langchain требует строку; пустая = сирота
+    out = ctx._sanitize([HumanMessage(content="q"), ai, tool])
+    assert all(m is not tool for m in out), "ToolMessage без tool_call_id убирается"
+    assert all(m is not ai for m in out), "после ухода результата AIMessage тоже сирота"
+
+
+def test_sanitize_keeps_valid_answered_pairs():
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    ai = AIMessage(content="", tool_calls=[
+        {"name": "read_file", "args": {}, "id": "c1", "type": "tool_call"}])
+    tool = ToolMessage(content="ok", tool_call_id="c1")
+    out = ctx._sanitize([HumanMessage(content="q"), ai, tool])
+    assert any(m is ai for m in out) and any(m is tool for m in out), "валидная пара остаётся"
+
+
+def test_fit_window_drops_non_message_entries():
+    from langchain_core.messages import BaseMessage, AIMessage, HumanMessage
+    msgs = [HumanMessage(content="q"), "__mycoder_replace_messages__", AIMessage(content="ok")]
+    window, stats = ctx.fit_window(msgs, budget=100000, max_count=None)
+    assert all(isinstance(m, BaseMessage) for m in window), "строки-маркеры не должны попадать в окно"
+    assert not any(isinstance(m, str) for m in window)
+
+
+# ===== РЕМОНТ 422 (must have a result) =====
+
+def test_repair_adds_stub_for_orphan_call():
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    ai = AIMessage(content="", tool_calls=[
+        {"name": "read_file", "args": {}, "id": "c1", "type": "tool_call"},
+        {"name": "run_command", "args": {}, "id": "c2", "type": "tool_call"}])
+    answered = ToolMessage(content="ok", tool_call_id="c1")  # только c1 закрыт
+    out, added = ctx.repair_missing_tool_results([HumanMessage(content="q"), ai, answered])
+    assert added == 1, "для незакрытого c2 добавляется одна заглушка"
+    stubs = [m for m in out if isinstance(m, ToolMessage) and m.tool_call_id == "c2"]
+    assert len(stubs) == 1 and "Прервано" in stubs[0].content
+    # исходный закрытый результат не дублируется
+    assert sum(1 for m in out if isinstance(m, ToolMessage) and m.tool_call_id == "c1") == 1
+
+
+def test_repair_strips_falsy_id_calls():
+    from langchain_core.messages import AIMessage, HumanMessage
+    ai = AIMessage(content="текст", tool_calls=[
+        {"name": "read_file", "args": {}, "id": None, "type": "tool_call"}])
+    out, added = ctx.repair_missing_tool_results([HumanMessage(content="q"), ai])
+    kept_ai = [m for m in out if isinstance(m, AIMessage)][0]
+    assert kept_ai.tool_calls == [], "вызов без id убирается — иначе API ждёт результат"
+    assert added == 0, "для убранного вызова без id заглушка не нужна"
+
+
+def test_is_result_pairing_error_detects_gigachat_422():
+    exc = _FakeStatusError(422, "Error code: 422 - INVALID_PARAMS: every assistant "
+                               "function call must have a result in history")
+    assert agent_mod._is_result_pairing_error(exc) is True
+    assert agent_mod._is_result_pairing_error(_FakeStatusError(429, "rate limit")) is False
+
+
+def test_invoke_model_repairs_on_422_then_succeeds(monkeypatch):
+    """422 про спаривание → история чинится заглушкой → повтор успешен без сброса."""
+    seen = {"calls": [], "n": 0}
+
+    async def fake_ainvoke(messages):
+        seen["n"] += 1
+        seen["calls"].append(list(messages))
+        if seen["n"] == 1:
+            raise _FakeStatusError(422, "Error code: 422 - INVALID_PARAMS: every assistant "
+                                        "function call must have a result in history")
+        return "OK"
+
+    monkeypatch.setattr(agent_mod, "model", type("M", (), {"ainvoke": staticmethod(fake_ainvoke)}))
+    monkeypatch.setattr(config, "MAX_RETRIES", 6)
+
+    orphan = AIMessage(content="", tool_calls=[
+        {"name": "read_file", "args": {}, "id": "x1", "type": "tool_call"}])
+    result = _run(agent_mod._invoke_model([HumanMessage(content="q"), orphan]))
+    assert result == "OK"
+    assert seen["n"] == 2, "один повтор после ремонта"
+    second = seen["calls"][1]
+    assert any(isinstance(m, ToolMessage) and m.tool_call_id == "x1" for m in second), \
+        "повторный запрос содержит закрытый результат"

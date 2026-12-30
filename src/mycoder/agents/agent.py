@@ -803,6 +803,15 @@ async def _interruptible_sleep(seconds: float) -> None:
         pass
 
 
+def _is_result_pairing_error(e: BaseException) -> bool:
+    """422 GigaChat «every assistant function call must have a result in history»."""
+    text = f"{type(e).__name__}: {e}".lower()
+    if "must have a result" in text or "function call must have" in text:
+        return True
+    status = getattr(e, "status_code", None) or getattr(e, "code", None)
+    return status == 422 and "invalid_params" in text
+
+
 async def _invoke_model(messages: list):
     """
     Вызов модели с повторными попытками на временные ошибки (429, 5xx, сеть).
@@ -812,16 +821,37 @@ async def _invoke_model(messages: list):
     Retry-After — ждём не меньше него. На каждом ретрае печатается строка
     [RETRY], чтобы ожидание не выглядело зависанием. Ctrl+Break/«stop»
     прерывает ожидание сразу.
+
+    Отдельно обрабатывается 422 про спаривание tool-вызовов: история чинится
+    заглушками результатов и запрос повторяется один раз (самовосстановление
+    отравленного треда без сброса).
     """
+    state = {"repaired": False, "messages": list(messages)}
+
+    async def _call():
+        try:
+            return await model.ainvoke(state["messages"])
+        except Exception as e:
+            if not state["repaired"] and _is_result_pairing_error(e):
+                fixed, added = ctx.repair_missing_tool_results(state["messages"])
+                if added:
+                    state["messages"] = fixed
+                    state["repaired"] = True
+                    print(f"[REPAIR] 422: закрыто незавершённых tool-вызовов: {added}",
+                          flush=True)
+                    logger.warning(f"Repaired {added} orphaned tool_call(s) after 422")
+                    return await model.ainvoke(state["messages"])
+            raise
+
     if config.MAX_RETRIES <= 0:
-        return await model.ainvoke(messages)
+        return await _call()
 
     last_exc: Optional[BaseException] = None
     attempt_no = 0
     while True:
         attempt_no += 1
         try:
-            return await model.ainvoke(messages)
+            return await _call()
         except Exception as e:
             if not _is_retryable(e) or attempt_no > config.MAX_RETRIES:
                 raise
@@ -1249,14 +1279,45 @@ class ModernAgent:
         except Exception as e:
             logger.warning(f"Thread repair after interrupt failed: {type(e).__name__}: {e}")
 
+    async def _orphan_tool_messages(self, cfg: dict, reason: str) -> list:
+        """ToolMessage-заглушки для AIMessage.tool_calls без результата.
+
+        Незакрытый вызов, оставшийся в истории после остановки хода, на каждом
+        следующем запросе даёт 422 «every assistant function call must have a
+        result in history». Закрываем таких сирот отметкой, чтобы тред жил.
+        """
+        try:
+            state = await self.graph.aget_state(cfg)
+            msgs = list((state.values or {}).get("messages", [])) if state else []
+            answered = {getattr(m, "tool_call_id", None) for m in msgs if isinstance(m, ToolMessage)}
+            orphans = []
+            for m in msgs:
+                if not isinstance(m, AIMessage):
+                    continue
+                for tc in (getattr(m, "tool_calls", None) or []):
+                    tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+                    if not tid or tid in answered:
+                        continue
+                    answered.add(tid)
+                    name = (tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")) or ""
+                    orphans.append(ToolMessage(
+                        content=f"⚠️ Ход остановлен ({reason}): результат не получен",
+                        tool_call_id=tid, name=name))
+            return orphans
+        except Exception:
+            return []
+
     async def _note_recursion_stop(self, cfg: dict) -> None:
         """
         Пометка в тред после graceful stop по RECURSION_LIMIT.
 
-        Граф остановился между узлами (не посреди tools), поэтому сиротских
-        tool_calls нет — достаточно служебной реплики с инструкцией продолжить.
+        Ход может оборваться на AIMessage с tool_calls до выполнения tools —
+        незакрытый вызов потом даёт 422 от API, поэтому сироты закрываются
+        заглушками, и следом кладётся служебная реплика с инструкцией продолжить.
         """
         try:
+            orphans = await self._orphan_tool_messages(
+                cfg, f"лимит шагов RECURSION_LIMIT={config.RECURSION_LIMIT}")
             note = HumanMessage(content=(
                 f"[СИСТЕМА] Ход остановлен: достигнут лимит шагов "
                 f"(RECURSION_LIMIT={config.RECURSION_LIMIT}). "
@@ -1264,7 +1325,8 @@ class ModernAgent:
                 f"не повторяя выполненные шаги. Если задача большая — разбей её "
                 f"на меньшие части или увеличь RECURSION_LIMIT."
             ))
-            await self.graph.aupdate_state(cfg, {"messages": [note]}, as_node="agent")
+            await self.graph.aupdate_state(cfg, {"messages": orphans + [note]},
+                                           as_node="tools" if orphans else "agent")
         except Exception as e:
             logger.warning(f"Recursion stop note failed: {type(e).__name__}: {e}")
 
@@ -1330,6 +1392,8 @@ class ModernAgent:
         может длиться бесконечно (реальный инцидент: 541 вызов за 61 минуту).
         """
         try:
+            orphans = await self._orphan_tool_messages(
+                cfg, f"бюджет действий MAX_ACTIONS_PER_TURN={config.MAX_ACTIONS_PER_TURN}")
             note = HumanMessage(content=(
                 f"[СИСТЕМА] Ход остановлен: достигнут бюджет действий "
                 f"(MAX_ACTIONS_PER_TURN={config.MAX_ACTIONS_PER_TURN} вызовов инструментов). "
@@ -1337,7 +1401,8 @@ class ModernAgent:
                 f"выполненные шаги. Если задача большая — разбей её на меньшие части "
                 f"(пункт плана на 5–10 вызовов) или увеличь MAX_ACTIONS_PER_TURN."
             ))
-            await self.graph.aupdate_state(cfg, {"messages": [note]}, as_node="agent")
+            await self.graph.aupdate_state(cfg, {"messages": orphans + [note]},
+                                           as_node="tools" if orphans else "agent")
         except Exception as e:
             logger.warning(f"Budget stop note failed: {type(e).__name__}: {e}")
 

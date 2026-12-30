@@ -588,11 +588,23 @@ def _call_ids(msg: Any) -> list:
     return ids
 
 
+def _tool_call_ids_all(msg: Any) -> list:
+    """Все id tool_calls AIMessage, включая пустые (None/'') — для строгой проверки."""
+    ids = []
+    for tc in getattr(msg, "tool_calls", None) or []:
+        tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+        ids.append(tid)
+    return ids
+
+
 def _sanitize(window: List[BaseMessage], protected: Any = None) -> List[BaseMessage]:
     """
     Убирает из окна сообщения, которые по отдельности делают запрос невалидным:
+    - не-сообщения (напр. просочившийся маркер) и ToolMessage без tool_call_id;
     - ToolMessage без своего AIMessage с tool_calls;
-    - AIMessage с tool_calls, для которых не осталось всех результатов.
+    - AIMessage с tool_calls, для которых не осталось всех результатов;
+    - AIMessage с tool_call без id (нельзя соотнести с результатом — провайдер
+      отвечает 422 «every assistant function call must have a result in history»).
     Защищённое сообщение (последний запрос пользователя) не удаляется.
 
     Удаления каскадируют: если AIMessage с вызовами [A, B] удалён (ответ B
@@ -603,31 +615,80 @@ def _sanitize(window: List[BaseMessage], protected: Any = None) -> List[BaseMess
     каждого прохода: однопроходная версия оставляла осиротевшие ToolMessage
     (parents/answered считались до удаления) и API отвечал 400.
     """
+    # Не-сообщения невалидны для API всегда.
+    window = [m for m in window if isinstance(m, BaseMessage)]
     while True:
         # Ведущие ToolMessage невалидны всегда: их родитель срезан началом окна.
         while window and isinstance(window[0], ToolMessage) and window[0] is not protected:
             window = window[1:]
 
-        answered = {tid for m in window if isinstance(m, ToolMessage) for tid in [m.tool_call_id]}
+        answered = {m.tool_call_id for m in window
+                    if isinstance(m, ToolMessage) and m.tool_call_id}
         parents = set()
         for m in window:
             if _has_tool_calls(m):
-                parents.update(_call_ids(m))
+                parents.update(tid for tid in _tool_call_ids_all(m) if tid)
 
         out = []
         for m in window:
             if m is not protected:
                 if isinstance(m, ToolMessage):
-                    if m.tool_call_id not in parents:
+                    if not m.tool_call_id or m.tool_call_id not in parents:
                         continue
                 elif isinstance(m, AIMessage) and _has_tool_calls(m):
-                    if not all(tid in answered for tid in _call_ids(m)):
+                    ids = _tool_call_ids_all(m)
+                    if any(not tid for tid in ids):
+                        continue      # вызов без id — API сочтёт его без результата
+                    if not all(tid in answered for tid in ids):
                         continue
             out.append(m)
 
         if len(out) == len(window):
             return out
         window = out
+
+
+def repair_missing_tool_results(messages: List[BaseMessage]) -> Tuple[List[BaseMessage], int]:
+    """
+    Гарантирует инвариант OpenAI-совместимого API: у каждого assistant tool_call
+    есть парный результат (ToolMessage). Страховка от 422 «every assistant function
+    call must have a result in history» — чинит историю прямо перед отправкой.
+
+    - выкидывает не-сообщения;
+    - у AIMessage убирает tool_calls без id (их нельзя связать с результатом);
+    - на каждый оставшийся вызов без результата дописывает ToolMessage-заглушку
+      «прервано выполнение» сразу после сообщения.
+
+    Возвращает (исправленный список, число добавленных заглушек).
+    """
+    answered = {m.tool_call_id for m in messages
+                if isinstance(m, ToolMessage) and getattr(m, "tool_call_id", None)}
+    out: List[BaseMessage] = []
+    added = 0
+    for m in messages:
+        if not isinstance(m, BaseMessage):
+            continue
+        if isinstance(m, AIMessage) and (getattr(m, "tool_calls", None) or []):
+            clean_calls = []
+            for tc in m.tool_calls:
+                tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+                if tid:
+                    clean_calls.append(tc)
+            if len(clean_calls) != len(m.tool_calls):
+                m = m.model_copy(update={"tool_calls": clean_calls})
+            out.append(m)
+            for tc in clean_calls:
+                tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+                if tid and tid not in answered:
+                    answered.add(tid)
+                    name = (tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")) or ""
+                    out.append(ToolMessage(
+                        content="⚠️ Прервано выполнение: результат не получен",
+                        tool_call_id=tid, name=name))
+                    added += 1
+            continue
+        out.append(m)
+    return out, added
 
 
 def fit_window(messages: Sequence[BaseMessage], budget: int,
@@ -651,6 +712,9 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
     - аварийные (сжатие старых выводов, вытеснение сообщений) срабатывают
       независимо от порога — только при реальной нехватке бюджета (budget).
     """
+    # Не-сообщения (маркер compact и т.п.) не должны попадать в оценку токенов
+    # и в запрос к API (иначе 422/400).
+    messages = [m for m in messages if isinstance(m, BaseMessage)]
     total = len(messages)
     tail = list(messages)
     if max_count and total > max_count:

@@ -649,7 +649,9 @@ def test_describe_fill_shows_capacity_percent():
         "parts": {"schemas": 8400, "tool_out": 19500},
     }
     line = ctx.describe_fill(info, limit=128000)
-    assert "[CTX 22%]" in line          # используется real=28000: 28000/128000 ≈ 22%
+    # процент — от оценки (tokens+system=32300 → 25%); real=28000 только аннотация API
+    assert "[CTX 25%]" in line
+    assert "API 28.0k" in line
     # tokens уже включает схемы; ёмкость = tokens/capacity = 27800/118000 ≈ 24%
     assert "ёмкость 24%" in line
 
@@ -943,3 +945,19 @@ def test_sanitize_trims_leading_tool_messages():
     pair = _tool_pair("call-1", "данные")
     out = ctx._sanitize([tool, human] + pair)
     assert out[0] is human, "окно не должно начинаться с ToolMessage"
+
+def test_request_tokens_ignores_real():
+    """real (input_tokens API) не влияет на процент: провайдер шлёт его с разбросом."""
+    info = {"tokens": 18000, "system": 4300, "real": 489}
+    assert ctx.request_tokens(info) == 22300, "процент должен считаться от оценки, а не от real=489"
+
+
+def test_describe_fill_percent_from_estimate_not_real():
+    """Процент заполнения — от оценки (tokens+system); real только аннотация API."""
+    info = {"tokens": 18000, "system": 4300, "real": 489, "capacity": 121000,
+            "parts": {"schemas": 9000}}
+    line = ctx.describe_fill(info, limit=268000)
+    expected_pct = ctx.fill_percent(22300, 268000)
+    assert f"[CTX {expected_pct}%]" in line, line
+    assert "[CTX 0%]" not in line, "0% от real=489 не должно появляться"
+    assert "API 489" in line, "факт API показывается справочно, отдельно от процента"

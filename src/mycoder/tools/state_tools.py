@@ -56,8 +56,10 @@ def init_project_state(goals: str, structure: str, roadmap: str = "") -> str:
     st.save()
     warn = ""
     if st.size_bytes() > config.STATE_MAX_BYTES:
-        warn = (f" ⚠️ размер больше лимита {config.STATE_MAX_BYTES}Б — сократи формулировки,"
-                f" этот артефакт уходит в контекст целиком.")
+        over = st.size_bytes() - config.STATE_MAX_BYTES
+        warn = (f" ⚠️ размер {st.size_bytes()}Б > лимита {config.STATE_MAX_BYTES}Б (+{over}Б): "
+                f"подрежь цели/структуру через update_state_section (подробный разбор — в "
+                f"план пункта), артефакт уходит в контекст целиком.")
     return f"✅ PROJECT_STATE.md создан: {len(st.roadmap)} пунктов, {st.size_bytes()} байт.{warn}"
 
 
@@ -90,11 +92,20 @@ def update_state_section(section: str, content: str) -> str:
     st = ProjectState.load()
     if not st.update_section(section, content):
         return "❌ Неизвестный раздел. Допустимы: 'цели', 'структура'."
+    size = st.size_bytes()
+    if size > config.STATE_MAX_BYTES:
+        # Не пишем и не режем: oversized-раздел отклоняется с точным таргетом.
+        # Иначе файл раздувается (to_context_block льёт его в контекст целиком) и
+        # размытое «сократи» провоцирует повтор того же вызова → карусель.
+        overflow = size - config.STATE_MAX_BYTES
+        allowed = max(0, len(content.encode("utf-8")) - overflow)
+        return (f"❌ Раздел '{section}' НЕ записан: состояние выросло бы до {size}Б "
+                f"> лимита {config.STATE_MAX_BYTES}Б. Сократи content минимум на "
+                f"{overflow}Б (раздел ≤ {allowed}Б ≈ {allowed // 2} символов кириллицы). "
+                f"Подробный разбор держи в плане пункта (start_item) или в поле 'решение' "
+                f"(set_item_status/close_item); в состояние — только краткая сводка.")
     st.save()
-    warn = ""
-    if st.size_bytes() > config.STATE_MAX_BYTES:
-        warn = f" ⚠️ размер {st.size_bytes()}Б > лимита {config.STATE_MAX_BYTES}Б — сократи."
-    return f"✅ Раздел '{section}' обновлён.{warn}"
+    return f"✅ Раздел '{section}' обновлён, {size}Б."
 
 
 @tool

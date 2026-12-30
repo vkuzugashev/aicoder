@@ -803,15 +803,11 @@ def _k(value: float) -> str:
 
 
 def request_tokens(info: Dict[str, Any]) -> int:
-    """
-    Размер запроса: системный блок + окно диалога (схемы инструментов уже входят
-    в `tokens`, см. fit_window._breakdown→total) или факт из API.
-
-    Схемы НЕ прибавляются повторно: `tokens` учитывает их внутри (schema + сумма
-    сообщений), поэтому `tokens == parts["total"]`, куда `schemas` уже включены.
-    """
-    if info.get("real"):
-        return int(info["real"])
+    """Размер запроса для индикатора заполнения: системный блок + окно диалога
+    (калиброванная оценка). `real` (факт input_tokens API) НЕ используется для
+    процента — провайдер (GigaChat) шлёт его с разбросом 489…18k по шагам одного
+    хода, из-за чего процент скачет 2%→0% при растущем окне. `real` остаётся в
+    CTX_INFO для калибровки бюджета (_calibrate_budget читает его напрямую)."""
     return int(info.get("tokens", 0)) + int(info.get("system", 0))
 
 
@@ -825,7 +821,9 @@ def describe_fill(info: Dict[str, Any], limit: int = 0) -> str:
     used = request_tokens(info)
     pct = fill_percent(used, limit)
     parts = info.get("parts") or {}
-    seg = [f"[CTX {pct}%] {format_bar(pct)}", ("~" if not info.get("real") else "") + f"{_k(used)}/{_k(limit)}"]
+    seg = [f"[CTX {pct}%] {format_bar(pct)}", f"{_k(used)}/{_k(limit)}"]
+    if info.get("real"):
+        seg.append(f"API {_k(int(info["real"]))}")
     # Ёмкость диалога — база порога COMPACT_START_PERCENT: [CTX %] считается от
     # лимита модели (как близко к ошибке API), а ёмкость NN% — от доступной
     # диалогу части окна (MAX_CONTEXT − system − safety), к которой привязан порог

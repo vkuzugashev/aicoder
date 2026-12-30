@@ -454,13 +454,23 @@ def test_call_model_no_loop_detect_disabled(monkeypatch):
     assert len(result["messages"]) == 1
 
 
-def test_call_model_self_heals_orphan_history(monkeypatch):
-    """Осиротевший assistant tool_call в истории закрывается заглушкой и попадает в состояние."""
+def test_call_model_sends_adjacent_history(monkeypatch):
+    """Незакрытый вызов закрывается заглушкой В ЗАПРОСЕ (сразу после вызова).
+    В состояние заглушки больше не дописываются в конец — это само порождало
+    разрыв смежности; смежно их закрывают _normalize_history_once (начало хода)
+    и _close_orphan_calls (graceful stop)."""
     import asyncio
     monkeypatch.setattr(config, "LOOP_DETECT", False)
     monkeypatch.setattr(config, "AUTO_CONTINUE", False)
     response = AIMessage(content="Привет!", tool_calls=[])
     _setup_call_model(monkeypatch, response)
+    seen = {}
+
+    async def capturing_invoke(messages):
+        seen["messages"] = list(messages)
+        return response
+
+    monkeypatch.setattr(agent_mod, "_invoke_model", capturing_invoke)
 
     history = [
         HumanMessage(content="сделай"),
@@ -470,10 +480,12 @@ def test_call_model_self_heals_orphan_history(monkeypatch):
     result = asyncio.new_event_loop().run_until_complete(
         agent_mod.call_model({"messages": history, "continues": 0, "loop_nudged": 0}))
 
-    stubs = [m for m in result["messages"]
-             if isinstance(m, ToolMessage) and m.tool_call_id == "orphan"]
-    assert len(stubs) == 1, "незакрытый вызов залечивается заглушкой в состоянии"
-    assert result["messages"][-1] is response, "ответ модели — последнее сообщение"
+    sent = seen["messages"]
+    stubs = [m for m in sent if isinstance(m, ToolMessage) and m.tool_call_id == "orphan"]
+    assert len(stubs) == 1, "незакрытый вызов закрыт заглушкой в запросе"
+    ai_idx = next(i for i, m in enumerate(sent) if m is history[1])
+    assert sent[ai_idx + 1] is stubs[0], "заглушка стоит непосредственно после вызова"
+    assert result["messages"] == [response], "заглушки не дописываются в конец состояния"
 
 
 # ===== LOOP_ASK: вопрос модели до остановки =====

@@ -1119,3 +1119,179 @@ def test_invoke_model_hard_recovers_by_stripping(monkeypatch):
     assert seen["n"] == 3, "исходный + после ремонта + после strip"
     third = seen["calls"][2]
     assert not any(isinstance(m, ToolMessage) for m in third), "жёсткий fallback убрал структуру"
+    third = seen["calls"][2]
+    assert not any(isinstance(m, ToolMessage) for m in third), "жёсткий fallback убрал структуру"
+
+
+# ===== СМЕЖНОСТЬ РЕЗУЛЬТАТОВ (group_tool_results) =====
+# GigaChat требует, чтобы ToolMessage стоял НЕПОСРЕДСТВЕННО после своего вызова.
+# Прерванные ходы и заглушки, дописанные в конец состояния, оставляли «ответ»
+# далеко позади вызова — API отвечал 422 на каждом ходу, хотя формально
+# «результат есть» (поэтому прежний ремонт молчал: added==0).
+
+def _ai_call(cid, name="read_file"):
+    return AIMessage(content="", tool_calls=[
+        {"name": name, "args": {}, "id": cid, "type": "tool_call"}])
+
+
+def test_group_moves_result_next_to_call():
+    """Результат стоит ПОСЛЕ реплики пользователя → переносится к вызову."""
+    ai = _ai_call("c1")
+    late = ToolMessage(content="ok", tool_call_id="c1")
+    msgs = [HumanMessage(content="q"), ai, HumanMessage(content="прервано"), late]
+    out, changed = ctx.group_tool_results(msgs)
+    assert changed > 0, "разорванная смежность должна чиниться"
+    assert len(out) == len(msgs), "перенос не теряет сообщения"
+    ai_idx = next(i for i, m in enumerate(out) if m is ai)
+    assert out[ai_idx + 1] is late, "результат встал сразу после вызова"
+
+
+def test_group_is_idempotent():
+    ai = _ai_call("c1")
+    late = ToolMessage(content="ok", tool_call_id="c1")
+    msgs = [HumanMessage(content="q"), ai, HumanMessage(content="прервано"), late]
+    once, _ = ctx.group_tool_results(msgs)
+    twice, changed2 = ctx.group_tool_results(once)
+    assert twice == once and changed2 == 0, "повторный запуск — no-op"
+
+
+def test_group_keeps_already_adjacent_untouched():
+    ai = _ai_call("c1")
+    res = ToolMessage(content="ok", tool_call_id="c1")
+    msgs = [HumanMessage(content="q"), ai, res, HumanMessage(content="дальше")]
+    out, changed = ctx.group_tool_results(msgs)
+    assert changed == 0 and out == msgs, "смежная история не меняется"
+
+
+def test_group_parallel_calls_results_in_call_order():
+    """Параллельные вызовы: оба результата сразу после, в порядке вызовов."""
+    ai = AIMessage(content="", tool_calls=[
+        {"name": "read_file", "args": {}, "id": "a", "type": "tool_call"},
+        {"name": "run_command", "args": {}, "id": "b", "type": "tool_call"}])
+    rb = ToolMessage(content="B", tool_call_id="b")
+    ra = ToolMessage(content="A", tool_call_id="a")
+    out, changed = ctx.group_tool_results([HumanMessage(content="q"), ai, rb, ra])
+    ai_idx = next(i for i, m in enumerate(out) if m is ai)
+    assert out[ai_idx + 1] is ra and out[ai_idx + 2] is rb, "порядок результатов = порядку вызовов"
+    assert changed > 0
+
+
+def test_group_stubs_unanswered_call_adjacent():
+    """Вызов вовсе без результата → заглушка СРАЗУ после вызова (не в конец)."""
+    ai = _ai_call("c9")
+    out, changed = ctx.group_tool_results([HumanMessage(content="q"), ai,
+                                           HumanMessage(content="реплика")])
+    ai_idx = next(i for i, m in enumerate(out) if m is ai)
+    stub = out[ai_idx + 1]
+    assert isinstance(stub, ToolMessage) and stub.tool_call_id == "c9"
+    assert "Прервано" in stub.content
+    assert changed == 1
+
+
+def test_group_drops_orphan_result():
+    """ToolMessage без вызова в списке (родитель вытеснен) — выбрасывается."""
+    orphan = ToolMessage(content="ok", tool_call_id="gone")
+    out, changed = ctx.group_tool_results([HumanMessage(content="q"), orphan])
+    assert all(m is not orphan for m in out), "сирота-результат невалидна без вызова"
+    assert changed == 1
+
+
+def test_group_duplicate_id_second_call_gets_own_stub():
+    ai1 = _ai_call("dup")
+    res = ToolMessage(content="ok", tool_call_id="dup")
+    ai2 = _ai_call("dup")
+    out, changed = ctx.group_tool_results([HumanMessage(content="q"), ai1, res, ai2])
+    i2 = next(i for i, m in enumerate(out) if m is ai2)
+    assert isinstance(out[i2 + 1], ToolMessage) and out[i2 + 1].tool_call_id == "dup"
+    assert out[i2 + 1] is not res, "один результат закрывает только первый вызов"
+    assert changed > 0
+
+
+def test_fit_window_output_is_adjacent(monkeypatch, _pin_fit_window_env):
+    """Окно, собранное fit_window, всегда смежно — иначе GigaChat 422."""
+    ai1 = _ai_call("c1")
+    late1 = ToolMessage(content="ok", tool_call_id="c1")
+    ai2 = _ai_call("c2")
+    msgs = [HumanMessage(content="задача"), ai1, HumanMessage(content="прервано"),
+            late1, ai2, HumanMessage(content="продолжай")]
+    window, stats = ctx.fit_window(msgs, budget=100000, max_count=None)
+    assert stats["grouped"] > 0, "перестройка смежности учтена в статистике"
+    for i, m in enumerate(window):
+        for tc in (getattr(m, "tool_calls", None) or []):
+            nxt = window[i + 1] if i + 1 < len(window) else None
+            assert isinstance(nxt, ToolMessage) and nxt.tool_call_id == tc.get("id"), \
+                "результат стоит непосредственно после вызова"
+
+
+# ===== ОДНОКРАТНАЯ ПОЧИНКА ИСТОРИИ (_normalize_history_once / _close_orphan_calls) =====
+
+class _FakeStateGraph:
+    """Мини-граф: aget_state/aupdate_state с редьюсером _MSG_REPLACE."""
+
+    def __init__(self, msgs):
+        self.values = {"messages": list(msgs)}
+        self.updates = []
+
+    async def aget_state(self, cfg):
+        return type("S", (), {"values": self.values})()
+
+    async def aupdate_state(self, cfg, update, as_node=None):
+        self.updates.append((update, as_node))
+        vals = update["messages"]
+        if vals and isinstance(vals[0], str) and vals[0] == agent_mod._MSG_REPLACE:
+            self.values["messages"] = list(vals[1:])
+        else:
+            self.values["messages"] = self.values["messages"] + list(vals)
+
+
+def _fake_agent_with_graph(graph):
+    agent = agent_mod.ModernAgent.__new__(agent_mod.ModernAgent)
+    agent.graph = graph
+    return agent
+
+
+def test_normalize_history_once_repairs_and_persists():
+    ai = _ai_call("c1")
+    late = ToolMessage(content="ok", tool_call_id="c1")
+    graph = _FakeStateGraph([HumanMessage(content="q"), ai,
+                             HumanMessage(content="прервано"), late])
+    agent = _fake_agent_with_graph(graph)
+    _run(agent._normalize_history_once({"configurable": {"thread_id": "main"}}))
+    assert len(graph.updates) == 1, "починка пишется в состояние один раз"
+    update, as_node = graph.updates[0]
+    assert update["messages"][0] == agent_mod._MSG_REPLACE, "история ЗАМЕНЯЕТСЯ, а не дописывается"
+    fixed = update["messages"][1:]
+    ai_idx = next(i for i, m in enumerate(fixed) if m is ai)
+    assert fixed[ai_idx + 1] is late, "результат встал сразу после вызова"
+    assert as_node is None, "нормализация не привязана к узлу графа"
+
+
+def test_normalize_history_once_is_noop_when_adjacent():
+    ai = _ai_call("c1")
+    res = ToolMessage(content="ok", tool_call_id="c1")
+    graph = _FakeStateGraph([HumanMessage(content="q"), ai, res])
+    agent = _fake_agent_with_graph(graph)
+    _run(agent._normalize_history_once({"configurable": {"thread_id": "main"}}))
+    assert graph.updates == [], "смежная история не перезаписывается (нет лишних записей)"
+
+
+def test_close_orphan_calls_inserts_stub_adjacent_with_note():
+    ai = _ai_call("c9")
+    graph = _FakeStateGraph([HumanMessage(content="q"), ai,
+                             HumanMessage(content="реплика после обрыва")])
+    agent = _fake_agent_with_graph(graph)
+    note = HumanMessage(content="[СИСТЕМА] Ход остановлен: тест")
+    _run(agent._close_orphan_calls({"configurable": {"thread_id": "main"}},
+                                   "⚠️ тест: результат не получен", note))
+    assert len(graph.updates) == 1
+    update, as_node = graph.updates[0]
+    assert update["messages"][0] == agent_mod._MSG_REPLACE
+    fixed, tail_note = update["messages"][1:-1], update["messages"][-1]
+    ai_idx = next(i for i, m in enumerate(fixed) if m is ai)
+    stub = fixed[ai_idx + 1]
+    assert isinstance(stub, ToolMessage) and stub.tool_call_id == "c9", \
+        "заглушка встала сразу после вызова, а не в конец истории"
+    assert "тест" in stub.content
+    assert tail_note is note and tail_note.content.startswith("[СИСТЕМА]")
+    assert as_node == "tools", "как и прежде — запись от узла tools"
+

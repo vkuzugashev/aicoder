@@ -704,6 +704,69 @@ def repair_missing_tool_results(messages: List[BaseMessage]) -> Tuple[List[BaseM
     return out, added
 
 
+def group_tool_results(messages: Sequence[BaseMessage],
+                       stub_text: str = "⚠️ Прервано выполнение: результат не получен"
+                       ) -> Tuple[List[BaseMessage], int]:
+    """
+    Гарантирует СМЕЖНОСТЬ пары «вызов → результат»: ToolMessage должен стоять
+    НЕПОСРЕДСТВЕННО после своего assistant tool_call. GigaChat сопоставляет пару
+    по позиции и отвечает 422 «every assistant function call must have a result
+    in history» даже тогда, когда результат в истории ЕСТЬ, но стоит позже —
+    после реплик пользователя (такое оставляют прерванные ходы и заглушки,
+    дописанные в конец состояния). Проверки «результат где-то после» этот случай
+    не видят — поэтому нужен именно перенос.
+
+    - не-сообщения выбрасываются;
+    - у AIMessage снимаются tool_calls без id (их нельзя связать с результатом);
+    - каждый ToolMessage переносится к своему вызову; id потребляются по порядку,
+      поэтому дубликаты id безопасны (второй дубль достанется следующему вызову
+      с тем же id или будет выброшен как сирота);
+    - ToolMessage без вызова в списке (родитель вытеснен) — выбрасывается;
+    - вызов вовсе без результата получает заглушку сразу после себя.
+
+    Идемпотентно: повторный запуск не меняет уже смежный список (и не создаёт
+    новых заглушек). Возвращает (исправленный список, сколько сообщений
+    перенесено/добавлено/убрано).
+    """
+    msgs = [m for m in messages if isinstance(m, BaseMessage)]
+    results: dict = {}
+    for m in msgs:
+        if isinstance(m, ToolMessage) and getattr(m, "tool_call_id", None):
+            results.setdefault(m.tool_call_id, []).append(m)
+    used: set = set()          # id() уже сопоставленных ToolMessage
+    out: List[BaseMessage] = []
+    added = 0
+    for m in msgs:
+        if isinstance(m, ToolMessage):
+            continue           # результат встанет непосредственно после вызова
+        calls = []
+        if isinstance(m, AIMessage):
+            raw = getattr(m, "tool_calls", None) or []
+            calls = [(tc, tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None))
+                     for tc in raw]
+            calls = [(tc, tid) for tc, tid in calls if tid]
+            if len(calls) != len(raw):
+                m = m.model_copy(update={"tool_calls": [tc for tc, _ in calls]})
+        out.append(m)
+        for tc, tid in calls:
+            pool = results.get(tid, [])
+            idx = next((k for k, t in enumerate(pool) if id(t) not in used), None)
+            if idx is not None:
+                used.add(id(pool[idx]))
+                out.append(pool[idx])
+                continue
+            name = (tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")) or ""
+            out.append(ToolMessage(content=stub_text, tool_call_id=tid, name=name))
+            added += 1
+    orig_pos = {id(m): i for i, m in enumerate(msgs) if isinstance(m, ToolMessage)}
+    kept_pos = {id(m): i for i, m in enumerate(out)
+                if isinstance(m, ToolMessage) and id(m) in orig_pos}
+    moved = sum(1 for mid, i in kept_pos.items() if orig_pos[mid] != i)
+    dropped = sum(1 for m in msgs
+                  if isinstance(m, ToolMessage) and id(m) not in kept_pos)
+    return out, moved + added + dropped
+
+
 def strip_all_tool_calls(messages: List[BaseMessage]) -> List[BaseMessage]:
     """
     Жёсткое восстановление от 422: снимает tool_calls у всех AIMessage (сообщение
@@ -820,6 +883,13 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
         tail = [m for m, k in zip(tail, keep) if k]
         tail = _sanitize(tail, last_human)
 
+    # Смежность результатов: GigaChat требует, чтобы ToolMessage стоял
+    # НЕПОСРЕДСТВЕННО после своего вызова. Прерванные ходы оставляли «ответ»
+    # далеко позади вызова (заглушки дописывались в конец состояния) — API
+    # отвечал 422, хотя формально результат был. Перестройка здесь покрывает
+    # и живой запрос, и персист сжатого окна (_compact_state_messages).
+    tail, grouped = group_tool_results(tail)
+
     tokens = int((schema + sum(_approx_count([m]) for m in tail)) * factor)
     stats = {
         "total": total,
@@ -831,6 +901,7 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
         "compressed": compressed,
         "dropped": dropped,
         "dropped_by_model": dropped_by_model,
+        "grouped": grouped,
         "parts": _breakdown(tail, tools),
         "capacity": cap,
     }

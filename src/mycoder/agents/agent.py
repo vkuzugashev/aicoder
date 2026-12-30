@@ -559,16 +559,15 @@ def _loop_guard(state: AgentState, response: AIMessage, calls: list, key: str):
 async def call_model(state: AgentState) -> dict:
     """Вызов модели: системный блок + окно диалога, вписанное в бюджет контекста"""
     messages = list(state["messages"])
-    # Позиционный ремонт истории ДО сборки окна: закрываем незавершённые
-    # assistant tool_calls (результат стоит не после вызова / дубль id) — иначе
-    # GigaChat отвечает 422 «every assistant function call must have a result».
-    # Добавленные заглушки (_healed) ниже дописываются в состояние, чтобы тред
-    # залечился один раз.
-    _orig = messages
-    messages, _ = ctx.repair_missing_tool_results(messages)
-    _orig_ids = {id(m) for m in _orig}
-    _healed = [m for m in messages
-               if isinstance(m, ToolMessage) and id(m) not in _orig_ids]
+    # Смежность результатов ДО сборки окна: результат каждого tool_call должен
+    # стоять НЕПОСРЕДСТВЕННО после вызова — GigaChat отвечает 422 и тогда, когда
+    # результат есть, но стоит позже (после реплик пользователя; так оставляют
+    # прерванные ходы и заглушки, дописанные в конец состояния). Проверки «результат
+    # где-то после» этот случай не видят, поэтому нужен именно перенос. Заглушки
+    # для вовсе незакрытых вызовов в состояние НЕ дописываются (прежде это само
+    # порождало разрыв смежности): их смежно закрывают _normalize_history_once
+    # в начале хода и _close_orphan_calls при graceful stop.
+    messages, _ = ctx.group_tool_results(messages)
 
     system_msg = SystemMessage(content=_build_system_context())
     system_tokens = ctx.count_tokens([system_msg])
@@ -618,7 +617,7 @@ async def call_model(state: AgentState) -> dict:
             logger.warning(f"Context overflow (factor {factor}): {type(e).__name__}: {str(e)[:200]}")
     if response is None:
         logger.error(f"Model call failed: {type(last_error).__name__}: {last_error}", exc_info=True)
-        return {"messages": _healed + [AIMessage(content=f"ERROR: {type(last_error).__name__}: {str(last_error)[:300]}")]}
+        return {"messages": [AIMessage(content=f"ERROR: {type(last_error).__name__}: {str(last_error)[:300]}")]}
 
     # Фактический размер запроса из ответа API точнее нашей оценки — дальше показываем его
     usage = getattr(response, "usage_metadata", None) or {}
@@ -713,7 +712,7 @@ async def call_model(state: AgentState) -> dict:
                 if guard is not None:
                     return guard
 
-    return {"messages": _healed + [response]}
+    return {"messages": [response]}
 
 # ===== ПОВТОРНЫЕ ПОПЫТКИ ВЫЗОВА МОДЕЛИ =====
 # 429 (rate limit) и 5xx — временные сбои провайдера: повторять.
@@ -851,10 +850,10 @@ async def _invoke_model(messages: list):
                     raise
                 if state["stage"] == 0:
                     state["stage"] = 1
-                    fixed, added = ctx.repair_missing_tool_results(state["messages"])
-                    print(f"[REPAIR] 422: закрыто незавершённых tool-вызовов: {added}",
-                          flush=True)
-                    logger.warning(f"422 pairing: repaired {added} orphaned tool_call(s)")
+                    fixed, fixed_count = ctx.group_tool_results(state["messages"])
+                    print(f"[REPAIR] 422: восстановлена смежность результатов "
+                          f"(перенесено/закрыто: {fixed_count})", flush=True)
+                    logger.warning(f"422 pairing: adjacency repaired ({fixed_count})")
                     state["messages"] = fixed
                     continue
                 if state["stage"] == 1:
@@ -1281,54 +1280,36 @@ class ModernAgent:
         прерывании, а следом — служебную реплику с резюме сделанного.
         """
         try:
-            state = await self.graph.aget_state(cfg)
-            msgs = list((state.values or {}).get("messages", [])) if state else []
-            answered = {getattr(m, "tool_call_id", None) for m in msgs if isinstance(m, ToolMessage)}
-            orphans = []
-            for m in msgs:
-                if not isinstance(m, AIMessage):
-                    continue
-                for tc in (getattr(m, "tool_calls", None) or []):
-                    tid = tc.get("id")
-                    if not tid or tid in answered:
-                        continue
-                    answered.add(tid)
-                    orphans.append(ToolMessage(
-                        content=f"⚠️ Прервано пользователем ({log.reason}): результат не получен",
-                        tool_call_id=tid, name=tc.get("name", "") or ""))
-            note = HumanMessage(content=log.note())
-            await self.graph.aupdate_state(cfg, {"messages": orphans + [note]},
-                                           as_node="tools" if orphans else "agent")
+            await self._close_orphan_calls(
+                cfg,
+                f"⚠️ Прервано пользователем ({log.reason}): результат не получен",
+                HumanMessage(content=log.note()))
         except Exception as e:
             logger.warning(f"Thread repair after interrupt failed: {type(e).__name__}: {e}")
 
-    async def _orphan_tool_messages(self, cfg: dict, reason: str) -> list:
-        """ToolMessage-заглушки для AIMessage.tool_calls без результата.
+    async def _close_orphan_calls(self, cfg: dict, stub_text: str, note: HumanMessage) -> None:
+        """Закрывает незавершённые assistant tool_calls и перезаписывает историю.
 
-        Незакрытый вызов, оставшийся в истории после остановки хода, на каждом
-        следующем запросе даёт 422 «every assistant function call must have a
-        result in history». Закрываем таких сирот отметкой, чтобы тред жил.
+        Заглушки вставляются НЕПОСРЕДСТВЕННО после своего вызова
+        (ctx.group_tool_results), а вся история пишется через маркер _MSG_REPLACE
+        (замена списка, а не дописывание). Прежняя версия дописывала заглушки в
+        КОНЕЦ состояния: формально «результат есть», но GigaChat требует смежности —
+        разорванная смежность давала 422 на каждом следующем ходу, а реактивный
+        ремонт видел «результат есть» и молчал.
         """
         try:
+            if not hasattr(self.graph, "aupdate_state"):
+                return
             state = await self.graph.aget_state(cfg)
             msgs = list((state.values or {}).get("messages", [])) if state else []
-            answered = {getattr(m, "tool_call_id", None) for m in msgs if isinstance(m, ToolMessage)}
-            orphans = []
-            for m in msgs:
-                if not isinstance(m, AIMessage):
-                    continue
-                for tc in (getattr(m, "tool_calls", None) or []):
-                    tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
-                    if not tid or tid in answered:
-                        continue
-                    answered.add(tid)
-                    name = (tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")) or ""
-                    orphans.append(ToolMessage(
-                        content=f"⚠️ Ход остановлен ({reason}): результат не получен",
-                        tool_call_id=tid, name=name))
-            return orphans
-        except Exception:
-            return []
+            fixed, changed = ctx.group_tool_results(msgs, stub_text=stub_text)
+            if fixed == msgs and not note:
+                return
+            await self.graph.aupdate_state(
+                cfg, {"messages": [_MSG_REPLACE, *fixed, note]},
+                as_node="tools" if changed else "agent")
+        except Exception as e:
+            logger.warning(f"Orphan tool_calls close failed: {type(e).__name__}: {e}")
 
     async def _note_recursion_stop(self, cfg: dict) -> None:
         """
@@ -1339,17 +1320,17 @@ class ModernAgent:
         заглушками, и следом кладётся служебная реплика с инструкцией продолжить.
         """
         try:
-            orphans = await self._orphan_tool_messages(
-                cfg, f"лимит шагов RECURSION_LIMIT={config.RECURSION_LIMIT}")
-            note = HumanMessage(content=(
-                f"[СИСТЕМА] Ход остановлен: достигнут лимит шагов "
-                f"(RECURSION_LIMIT={config.RECURSION_LIMIT}). "
-                f"Сделанное сохранено. Продолжай с незавершённого места, "
-                f"не повторяя выполненные шаги. Если задача большая — разбей её "
-                f"на меньшие части или увеличь RECURSION_LIMIT."
-            ))
-            await self.graph.aupdate_state(cfg, {"messages": orphans + [note]},
-                                           as_node="tools" if orphans else "agent")
+            await self._close_orphan_calls(
+                cfg,
+                f"⚠️ Ход остановлен (лимит шагов RECURSION_LIMIT={config.RECURSION_LIMIT}): "
+                f"результат не получен",
+                HumanMessage(content=(
+                    f"[СИСТЕМА] Ход остановлен: достигнут лимит шагов "
+                    f"(RECURSION_LIMIT={config.RECURSION_LIMIT}). "
+                    f"Сделанное сохранено. Продолжай с незавершённого места, "
+                    f"не повторяя выполненные шаги. Если задача большая — разбей её "
+                    f"на меньшие части или увеличь RECURSION_LIMIT."
+                )))
         except Exception as e:
             logger.warning(f"Recursion stop note failed: {type(e).__name__}: {e}")
 
@@ -1415,17 +1396,17 @@ class ModernAgent:
         может длиться бесконечно (реальный инцидент: 541 вызов за 61 минуту).
         """
         try:
-            orphans = await self._orphan_tool_messages(
-                cfg, f"бюджет действий MAX_ACTIONS_PER_TURN={config.MAX_ACTIONS_PER_TURN}")
-            note = HumanMessage(content=(
-                f"[СИСТЕМА] Ход остановлен: достигнут бюджет действий "
-                f"(MAX_ACTIONS_PER_TURN={config.MAX_ACTIONS_PER_TURN} вызовов инструментов). "
-                f"Сделанное сохранено. Продолжай с незавершённого места, не повторяя "
-                f"выполненные шаги. Если задача большая — разбей её на меньшие части "
-                f"(пункт плана на 5–10 вызовов) или увеличь MAX_ACTIONS_PER_TURN."
-            ))
-            await self.graph.aupdate_state(cfg, {"messages": orphans + [note]},
-                                           as_node="tools" if orphans else "agent")
+            await self._close_orphan_calls(
+                cfg,
+                f"⚠️ Ход остановлен (бюджет действий "
+                f"MAX_ACTIONS_PER_TURN={config.MAX_ACTIONS_PER_TURN}): результат не получен",
+                HumanMessage(content=(
+                    f"[СИСТЕМА] Ход остановлен: достигнут бюджет действий "
+                    f"(MAX_ACTIONS_PER_TURN={config.MAX_ACTIONS_PER_TURN} вызовов инструментов). "
+                    f"Сделанное сохранено. Продолжай с незавершённого места, не повторяя "
+                    f"выполненные шаги. Если задача большая — разбей её на меньшие части "
+                    f"(пункт плана на 5–10 вызовов) или увеличь MAX_ACTIONS_PER_TURN."
+                )))
         except Exception as e:
             logger.warning(f"Budget stop note failed: {type(e).__name__}: {e}")
 
@@ -1459,6 +1440,10 @@ class ModernAgent:
             last_pct = pct
             _emit(f"   {ctx.describe_fill(CTX_INFO)}", blank=False)
         
+        # Однократная починка истории треда: смежность tool-результатов.
+        # Идемпотентно — после первого запуска ничего не меняет и не пишет.
+        await self._normalize_history_once(cfg)
+
         try:
             async for chunk in self.graph.astream(
                 {"messages": [HumanMessage(content=user_input)], "continues": 0, "loop_nudged": 0,
@@ -1758,6 +1743,33 @@ class ModernAgent:
 
         logger.info("Reset: " + "; ".join(report))
         return "\n".join("  " + line for line in report)
+
+    async def _normalize_history_once(self, cfg: dict) -> None:
+        """Однократная починка истории треда: смежность tool-результатов.
+
+        GigaChat требует, чтобы результат стоял НЕПОСРЕДСТВЕННО после своего
+        вызова; прерванные ходы и заглушки, дописанные в конец состояния,
+        оставляли «ответ» через десятки сообщений после вызова — API отвечал
+        422 на каждом ходу, а реактивный ремонт видел «результат есть» и молчал.
+        Здесь история перестраивается (ctx.group_tool_results) и пишется через
+        _MSG_REPLACE; дальше функция — no-op (идемпотентно): уже смежная история
+        не меняется, записи в чекпоинт не происходит.
+        """
+        try:
+            if not hasattr(self.graph, "aupdate_state"):
+                return
+            state = await self.graph.aget_state(cfg)
+            msgs = list((state.values or {}).get("messages", [])) if state else []
+            if not msgs:
+                return
+            fixed, changed = ctx.group_tool_results(msgs)
+            if fixed == msgs:
+                return
+            await self.graph.aupdate_state(cfg, {"messages": [_MSG_REPLACE, *fixed]})
+            logger.info(f"History normalized: смежность восстановлена "
+                        f"({changed} tool-результат(ов) перенесено/закрыто/убрано)")
+        except Exception as e:
+            logger.warning(f"History normalization failed: {type(e).__name__}: {e}")
 
     async def _compact_state_messages(self, cfg: dict) -> None:
         """Сжимает state.messages треда до fit_window и пишет обратно через

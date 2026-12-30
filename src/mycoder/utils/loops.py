@@ -25,6 +25,26 @@ _MUTATING_TOOLS = frozenset({
     "npm_install", "npm_build",
 })
 
+# read_file БЕЗ границ (end_line=0) возвращает не более первых MAX_READ_LINES строк,
+# а не «весь файл». read_span отдаёт для такого вызова sentinel (1, 10**9) — если
+# записать его в покрытие detect_reread как есть, первое «ознакомительное» чтение
+# большого файла отравляет покрытие (1, 10**9), и любое последующее порционное
+# чтение того же файла перекрывает «весь файл» → ложный повтор. Поэтому sentinel
+# каппится до реального максимума no-bounds чтения: (start, start + no_bounds_max - 1).
+_NO_BOUNDS_SENTINEL = 10 ** 9
+DEFAULT_NO_BOUNDS_MAX_LINES = 400
+
+
+def _cap_no_bounds_span(span: Optional[tuple], no_bounds_max: int) -> Optional[tuple]:
+    """Для no-bounds чтения (end = sentinel) ограничивает покрытие реально показываемым
+    максимумом; явные диапазоны (включая большие) не трогает."""
+    if span is None:
+        return None
+    start, end = span
+    if end >= _NO_BOUNDS_SENTINEL:
+        end = start + no_bounds_max - 1
+    return start, end
+
 
 def is_mutating(name: str) -> bool:
     """True, если вызов инструмента меняет состояние (write/edit/план/сборка)."""
@@ -264,7 +284,8 @@ def read_span(args: Dict) -> Optional[tuple]:
 
 
 def detect_reread(calls: List[Dict[str, str]], max_reads: int = 3,
-                  overlap: int = 90, window: int = 0) -> Optional[str]:
+                  overlap: int = 90, window: int = 0,
+                  no_bounds_max: int = DEFAULT_NO_BOUNDS_MAX_LINES) -> Optional[str]:
     """
     Ловит повторные чтения ОДНОГО файла без правок — независимо от точных границ.
 
@@ -272,6 +293,12 @@ def detect_reread(calls: List[Dict[str, str]], max_reads: int = 3,
     более чем на `overlap` %. Порционное чтение НОВЫХ участков файла
     (1–200, 201–400, 401–600 …) не является повтором: покрытие каждого нового
     диапазона нулевое.
+
+    read_file БЕЗ границ (end_line=0) возвращает не более первых `no_bounds_max`
+    строк, а не весь файл. read_span отдаёт для такого вызова sentinel (1, 10**9);
+    здесь он каппится до (start, start + no_bounds_max - 1), чтобы ознакомительное
+    чтение большого файла не отравляло покрытие и порционное продолжение не
+    ловилось как повтор. Явные диапазоны (в т.ч. большие) не каппятся.
 
     «Прогресс» — правка этого же файла (write/edit/append; см. is_mutating):
     после неё накопленное покрытие сбрасывается — файл изменился, перечитывать
@@ -295,7 +322,7 @@ def detect_reread(calls: List[Dict[str, str]], max_reads: int = 3,
             continue
         if name != "read_file" or not path:
             continue
-        span = read_span(call.get("args") or {})
+        span = _cap_no_bounds_span(read_span(call.get("args") or {}), no_bounds_max)
         if span is None:
             continue
         start, end = span

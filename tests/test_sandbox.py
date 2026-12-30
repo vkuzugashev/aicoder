@@ -103,3 +103,45 @@ def test_delete_dir_refuses_work_root(tmp_path, monkeypatch):
     sandbox.reset_cache()
     out = delete_dir.invoke({"path": str(tmp_path)})
     assert "Нельзя удалить рабочую директорию" in out, out
+
+
+# ===== docker: запуск контейнеров/образов исключается из проверки путей песочницей =====
+# Регресс: `docker run -v C:\Users\…\repo:/data img` несёт абсолютный хост-путь вне
+# рабочей папки → _PATH_RE ловил его как «путь в команде — вне рабочих корней» и
+# run_command блокировался. Docker-команды (docker/docker-compose первым токеном)
+# из проверки путей исключаются; не-docker команды с внешним путём блокируются.
+
+def _strict(monkeypatch):
+    monkeypatch.setattr(config, "SANDBOX_MODE", "strict", raising=False)
+    monkeypatch.setattr(config, "ALLOWED_DIRS", "", raising=False)
+    monkeypatch.setattr(config, "READ_ONLY_DIRS", "", raising=False)
+    monkeypatch.setattr(config, "CHECK_COMMANDS", True, raising=False)
+    sandbox.reset_cache()
+
+
+def test_docker_commands_exempt_from_path_sandbox(tmp_path, monkeypatch):
+    _strict(monkeypatch)
+    outside = "C:\\Users\\penart\\outside\\repo"
+    assert sandbox.check_command(f"docker run -v {outside}:/data alpine:latest", cwd=str(tmp_path)) == []
+    assert sandbox.check_command("docker build -f C:\\outside\\Dockerfile .", cwd=str(tmp_path)) == []
+    assert sandbox.check_command("docker.exe run --rm -v D:\\data:/x img", cwd=str(tmp_path)) == []
+    assert sandbox.check_command("docker compose up -d", cwd=str(tmp_path)) == []
+    assert sandbox.check_command('"C:\\Program Files\\Docker\\resources\\bin\\docker.exe" run hello-world', cwd=str(tmp_path)) == []
+
+
+def test_non_docker_outside_path_still_blocked(tmp_path, monkeypatch):
+    _strict(monkeypatch)
+    outside = "C:\\Users\\penart\\outside\\repo"
+    probs = sandbox.check_command(f"echo {outside}", cwd=str(tmp_path))
+    assert probs, "обычная команда с внешним путём должна блокироваться"
+    probs2 = sandbox.check_command(f"mydocker-helper run {outside}", cwd=str(tmp_path))
+    assert probs2, "docker не первым токеном не должен давать обход песочницы"
+    probs3 = sandbox.check_command("sudo docker run -v C:\\outside:/data img", cwd=str(tmp_path))
+    assert probs3, "`sudo docker` (первый токен sudo) не распознаётся как docker-обход"
+
+
+def test_docker_exempt_only_affects_path_checks(tmp_path, monkeypatch):
+    # при выключенной проверке команд песочница молчит и без docker-обхода — не ломаем.
+    monkeypatch.setattr(config, "CHECK_COMMANDS", False, raising=False)
+    sandbox.reset_cache()
+    assert sandbox.check_command("docker run -v C:\\outside:/data img", cwd=str(tmp_path)) == []

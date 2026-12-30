@@ -138,6 +138,16 @@ def is_root(path) -> bool:
     return any(os.path.normcase(str(r)) == target for r in roots()[0])
 
 
+def is_service_dir(path) -> bool:
+    """path — служебная папка агента (DATA_DIR) или файл/папка внутри неё."""
+    try:
+        target = canonical(Path(path).resolve())
+    except OSError:
+        return False
+    data_dir = canonical(config.DATA_DIR.resolve())
+    return target == data_dir or _within(data_dir, target)
+
+
 # --- Отказ -------------------------------------------------------------------
 
 def _rel_to_roots(target: Path) -> List[str]:
@@ -261,7 +271,7 @@ def resolve_write(path, base=None, tool: str = "") -> Path:
             f"Для записи добавь её в ALLOWED_DIRS без префикса ro:."
         )
     data_dir = canonical(config.DATA_DIR.resolve())
-    if _within(data_dir, target) and target != data_dir:
+    if _within(data_dir, target):
         log_denial(tool or "path", str(path), f"служебная папка {data_dir.name}")
         raise SandboxError(
             f"Служебная папка '{data_dir}' принадлежит агенту (логи, чекпоинты, база "
@@ -404,6 +414,27 @@ def _looks_pathy(token: str) -> bool:
     return bool(_PATH_RE.search(token))
 
 
+def _is_docker_invocation(text: str) -> bool:
+    r"""Сама команда — запуск docker/docker-compose (первый токен), а не путь-аргумент.
+
+    Покрывает `docker …`, `docker.exe …`, `docker compose …`,
+    `C:\Program Files\Docker\…\docker.exe …` (кавычки вокруг пути с пробелами
+    учитываются shlex'ом). `sudo docker` / docker не первым токеном не
+    распознаются — обход только когда docker и есть выполняемая команда.
+    """
+    try:
+        toks = shlex.split(text, posix=True)
+    except ValueError:
+        toks = text.split()
+    if not toks:
+        return False
+    first = toks[0].strip().strip("\"").strip("'")
+    name = os.path.basename(first).lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name in ("docker", "docker-compose")
+
+
 def _check_literal(raw, cwd: Path, problems: List[str], kind: str, write: bool = False) -> None:
     """Один путь-кандидат из команды: развернуть, разрешить, проверить границы."""
     # Точку не снимаем: '..' — это путь наверх, а не конец предложения.
@@ -520,6 +551,14 @@ def check_command(command, cwd=None) -> List[str]:
     text = command if isinstance(command, str) else " ".join(str(c) for c in command)
     if not text.strip():
         return []
+
+    # Docker-команды (запуск контейнеров/образов/compose) из проверки путей песочницей
+    # исключаются: `-v`/`--mount`/`-f`/`--name` несут абсолютные хост-пути вне рабочей
+    # папки, и это легальный dev-workflow, а не обход песочницы. Не-docker команды
+    # проверяются как раньше. (docker не первым токеном / `sudo docker` не обходятся.)
+    if _is_docker_invocation(text):
+        return []
+
     base = Path(cwd) if cwd else config.WORK_DIR
     problems: List[str] = []
     seen = set()

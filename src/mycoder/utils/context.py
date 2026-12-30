@@ -678,7 +678,8 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
     schema = _approx_count([], tools) if tools else 0
     per = [_approx_count([m]) for m in tail]
     approx = schema + sum(per)
-    factor = count_tokens(tail, tools) / approx if approx else 1.0
+    calibrated = count_tokens(tail, tools)
+    factor = calibrated / approx if approx else 1.0
     limit = budget / factor if factor > 0 else budget
 
     # «Предупредительные» ступени: только когда окно уже заметно заполнено.
@@ -686,16 +687,15 @@ def fit_window(messages: Sequence[BaseMessage], budget: int,
     # а не от бюджета вытеснения (budget): порог не должен зависеть от резерва под
     # ответ, иначе компакт включается раньше 70% заполнения окна.
     #
-    # Ёмкость задана в РЕАЛЬНЫХ токенах, а approx — сырая оценка до калибровки.
-    # Чтобы порог срабатывал ровно там, где индикатор показывает «ёмкость 70%»,
-    # приводим ёмкость в ту же шкалу, что и approx (делим на factor, как в limit).
-    # Иначе при factor>1 микро-компакт опаздывал на (factor−1)·100% ёмкости:
-    # индикатор показывал «ёмкость 75%», а триггер «70% ёмкости» ещё не срабатывал.
+    # Ёмкость задана в РЕАЛЬНЫХ (калиброванных) токенах, как и `calibrated` ниже —
+    # порог срабатывает ровно там, где индикатор показывает «ёмкость N%». Раньше
+    # сравнивалась СЫРАЯ оценка с ёмкостью, поделённой на factor: при factor>1
+    # микро-компакт опаздывал на (factor−1)·100% ёмкости (индикатор «ёмкость 75%»,
+    # а триггер «70% ёмкости» ещё молчал).
     cap = int(capacity) if capacity else budget
-    cap_scale = cap / factor if factor > 0 else cap
     compacted = 0
     trimmed = 0
-    if approx > cap_scale * max(0.0, min(1.0, config.COMPACT_START_PERCENT / 100.0)):
+    if calibrated > cap * max(0.0, min(1.0, config.COMPACT_START_PERCENT / 100.0)):
         tail, compacted = _micro_compact(tail, budget)
         tail, trimmed = _trim_call_args(tail, budget)
         per = [_approx_count([m]) for m in tail]

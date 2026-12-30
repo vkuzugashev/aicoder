@@ -19,6 +19,21 @@ from mycoder.agents import agent as agent_mod
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 
+@pytest.fixture
+def _pin_fit_window_env(monkeypatch):
+    """Фиксирует окно и производные пороги fit_window под документированные дефолты
+    (пакетный/проектный .env с 268000 ломает _compact_min_chars/_compact_excerpt_chars/
+    _tool_output_limit и делает fit_window-тесты env-хрупкими). Подставляется только
+    тестам fit_window; тесты, проверяющие сами пороги (scale_with_window/env_override/
+    read_char_budget), этот фикс не используют и видят реальные значения."""
+    monkeypatch.setattr(config, "MAX_CONTEXT", 32768, raising=False)
+    monkeypatch.setattr(config, "CHARS_PER_TOKEN", 2.5, raising=False)
+    monkeypatch.setattr(type(config), "_compact_min_chars", 1200, raising=False)
+    monkeypatch.setattr(type(config), "_compact_excerpt_chars", 700, raising=False)
+    monkeypatch.setattr(type(config), "_tool_output_limit", 33500, raising=False)
+    monkeypatch.setattr(type(config), "_ctx_safety", 1024, raising=False)
+
+
 # ===== РАСЧЁТНЫЕ ПОРОГИ =====
 
 def test_computed_thresholds_scale_with_window(monkeypatch):
@@ -133,7 +148,7 @@ def _tool_pair(call_id: str, text: str) -> list:
 
 # ===== ПОРОГ ЗАПУСКА ПРЕДУПРЕДИТЕЛЬНЫХ СТУПЕНЕЙ =====
 
-def test_micro_compact_not_triggered_below_threshold(monkeypatch):
+def test_micro_compact_not_triggered_below_threshold(monkeypatch, _pin_fit_window_env):
     """При заполнении ниже COMPACT_START_PERCENT окно не трогается."""
     monkeypatch.setattr(config, "COMPACT_START_PERCENT", 40)
     # 10 выводов по 5000 симв. — при старом поведении (всегда) 2+ свёрнулось бы
@@ -149,7 +164,7 @@ def test_micro_compact_not_triggered_below_threshold(monkeypatch):
     assert all(not m.content.startswith(ctx.COMPACT_TAG) for m in tool_msgs)
 
 
-def test_micro_compact_triggered_above_threshold(monkeypatch):
+def test_micro_compact_triggered_above_threshold(monkeypatch, _pin_fit_window_env):
     """При заполнении выше порога микро-компакт включается."""
     monkeypatch.setattr(config, "COMPACT_START_PERCENT", 40)
     messages = [HumanMessage(content="задача")]
@@ -163,7 +178,7 @@ def test_micro_compact_triggered_above_threshold(monkeypatch):
     assert stats["compacted"] > 0 or stats["compressed"] > 0 or stats["dropped"] > 0
 
 
-def test_emergency_stages_work_below_threshold(monkeypatch):
+def test_emergency_stages_work_below_threshold(monkeypatch, _pin_fit_window_env):
     """Аварийные ступени (сжатие, вытеснение) работают независимо от порога."""
     monkeypatch.setattr(config, "COMPACT_START_PERCENT", 40)
     messages = [HumanMessage(content="задача")]
@@ -577,7 +592,7 @@ def test_find_drop_refs_no_duplicates():
     assert refs == ["src/main.go"]
 
 
-def test_fit_window_drops_marked():
+def test_fit_window_drops_marked(_pin_fit_window_env):
     big_content = "x" * 10000
     messages = [
         HumanMessage(content="Прочитай файл"),
@@ -594,7 +609,7 @@ def test_fit_window_drops_marked():
     assert tool_msgs[0].content.startswith(ctx.DROP_TAG)
 
 
-def test_fit_window_no_drop_when_disabled():
+def test_fit_window_no_drop_when_disabled(_pin_fit_window_env):
     original = config.MODEL_CONTEXT_CONTROL
     try:
         config.MODEL_CONTEXT_CONTROL = False
@@ -719,7 +734,7 @@ def test_capacity_for_ignores_answer_reserve():
 
 # ===== Порог компакта привязан к ёмкости, а не к бюджету вытеснения =====
 
-def test_compact_threshold_uses_capacity_not_budget(monkeypatch):
+def test_compact_threshold_uses_capacity_not_budget(monkeypatch, _pin_fit_window_env):
     """Компакт не срабатывает, пока окно не заполнит COMPACT_START_PERCENT ёмкости.
 
     Регресс на баг: раньше порог считался от урезанного бюджета и резал контекст
@@ -738,7 +753,7 @@ def test_compact_threshold_uses_capacity_not_budget(monkeypatch):
     assert stats["capacity"] == 120_000
 
 
-def test_compact_uses_capacity_even_when_budget_small(monkeypatch):
+def test_compact_uses_capacity_even_when_budget_small(monkeypatch, _pin_fit_window_env):
     """Порог от ёмкости, а не от бюджета вытеснения.
 
     Окно ~65k. При ёмкости 120k (порог 70% = 84k) компакт НЕ срабатывает —
@@ -780,7 +795,7 @@ def test_keep_recent_are_message_counts_not_tokens():
     assert 0 < cfg._keep_recent_tool_outputs <= 32
 
 
-def test_micro_compact_works_with_many_messages(monkeypatch):
+def test_micro_compact_works_with_many_messages(monkeypatch, _pin_fit_window_env):
     """При сотнях выводов микро-компакт срабатывает и вытеснения НЕ требуется.
 
     Регресс на баг «keep в токенах»: без ручных патчей, при дефолтных keep,
@@ -811,11 +826,13 @@ def test_is_system_note_detects_only_bracket_notes():
                                               tool_call_id="c1"))
 
 
-def test_fit_window_keeps_system_note_when_dropping(monkeypatch):
-    """При вытеснении [СИСТЕМА]-подсказка остаётся в окне, а не выбрасывается первой.
+def test_fit_window_keeps_system_note_when_dropping(monkeypatch, _pin_fit_window_env):
+    """Под давлением бюджета [СИСТЕМА]-подсказка остаётся в окне, а не выбрасывается первой.
 
     Реальный инцидент: подсказка детектора вытеснялась при заполненном окне
     раньше, чем модель успевала её учесть (500+ компактов, детектор «молчит»).
+    Давление снимает либо микро-компакт, либо вытеснение — в обоих случаях
+    служебная реплика должна пережить ужатие окна.
     """
     monkeypatch.setattr(config, "COMPACT_START_PERCENT", 70)
     monkeypatch.setattr(config, "MODEL_CONTEXT_CONTROL", False)
@@ -828,12 +845,12 @@ def test_fit_window_keeps_system_note_when_dropping(monkeypatch):
     messages.append(_tool_pair("call-last", "y" * 20000)[1])
 
     window, stats = ctx.fit_window(messages, budget=20000, max_count=None)
-    assert stats["dropped"] > 0, "при таком бюджете вытеснение обязано сработать"
+    assert stats["compacted"] > 0 or stats["dropped"] > 0, "при таком бюджете окно обязано ужаться (компакт или вытеснение)"
     assert any(m is note for m in window), "служебная реплика не должна вытесняться"
 
 # ===== Порог компакта соразмерен калибровке (factor) =====
 
-def test_compact_threshold_respects_calibration_factor(monkeypatch):
+def test_compact_threshold_respects_calibration_factor(monkeypatch, _pin_fit_window_env):
     """Порог компакта считается в тех же единицах, что индикатор «ёмкость %».
 
     Регресс: триггер сравнивал СЫРУЮ оценку с ёмкостью в РЕАЛЬНЫХ токенах, а

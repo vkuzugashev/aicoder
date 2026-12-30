@@ -244,6 +244,8 @@ def delete_dir(path: str):
         return f"❌ Директория не найдена: '{path}'"
     if sandbox.is_root(dir_path):
         return "❌ Нельзя удалить рабочую директорию (корень доступа)"
+    if sandbox.is_service_dir(dir_path):
+        return "❌ Нельзя удалить служебную папку (логи, чекпоинты, база знаний, .env, промпты): '{path}'"
     shutil.rmtree(dir_path)
     return f'✅ Директория успешно удалена {dir_path}'
 
@@ -309,29 +311,12 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
     if s > total:
         return f"⚠️ start_line={s} за концом файла (всего {total} строк)"
 
-    # Защита от «карусели со сдвигом диапазона»: тот же неизменённый файл, другой
-    # (но почти полностью уже прочитанный) диапазон. Точный отпечаток ниже такой
-    # вызов не ловит — 40–77 и 40–78 это разные ключи. Здесь повтор считается по
-    # ПЕРЕКРЫТИЮ с уже прочитанным: READ_PATH_WARN-е — предупреждение,
-    # READ_PATH_BLOCK-е — отказ. Новые участки файла читаются свободно.
-    cover_key = _read_fingerprint(file_path, 0, 0)[:3]
-    spans = _read_coverage.setdefault(cover_key, [])
-    is_repeat = bool(spans) and _overlap_percent(spans, s, e) >= config.READ_PATH_OVERLAP_PERCENT
-    # Номер чтения этого места, включая первое: 2 = первый повтор (как READ_REPEAT_*).
-    pcount = 1
-    if is_repeat:
-        pcount = max(_read_path_counts.get(cover_key, 0), 1) + 1
-        _read_path_counts[cover_key] = pcount
-        if config.READ_PATH_BLOCK and pcount >= config.READ_PATH_BLOCK:
-            print(f"⛔ read_file: повтор прочитанного места ({pcount}x): {path} {s}-{e}")
-            return (f"⛔ Не читаю: '{path}', строки {s}–{e} уже прочитаны (повтор #{pcount} "
-                    f"со сдвигом границ), файл не менялся. Содержимое этого места уже "
-                    f"получено в этом ходе и лежит в контексте (возможно, свёрнуто пометкой "
-                    f"[микро-компакт]). Это НЕ потеря данных. Переходи к действию "
-                    f"(write_file/edit_file/append_file) или читай участок, который ещё не "
-                    f"прочитан. Повторно этот файл не открою.")
-    spans.append((s, e))
-    _read_coverage[cover_key] = _merge_spans(spans)
+    # Покрытие строк (защита от «карусели со сдвигом диапазона») записывается ниже,
+    # после символьного цикла — по ФАКТИЧЕСКИ показанным строкам (s..shown_to), а не
+    # по запрошенному (s..e): символьный бюджет мог обрезать вывод, и следующий чанк
+    # «shown_to+1..» перекрывал бы завышенное покрытие → ложный отказ на законном
+    # продолжении. Точный отпечаток ниже (тот же диапазон + неизменённый файл) от
+    # показанного диапазона не зависит и остаётся выше.
 
     # Защита от «карусели чтения»: тот же файл + тот же диапазон + файл не менялся.
     fingerprint = _read_fingerprint(file_path, s, e)
@@ -364,6 +349,34 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
         used += len(row) + 1
         shown_to = i
 
+    # Защита от «карусели со сдвигом диапазона»: тот же неизменённый файл, другой
+    # (но почти полностью уже прочитанный) диапазон. Точный отпечаток ниже такой
+    # вызов не ловит — 40–77 и 40–78 это разные ключи. Здесь повтор считается по
+    # ПЕРЕКРЫТИЮ с уже прочитанным, но по ФАКТИЧЕСКИ показанным строкам
+    # (s..shown_to), а не по запрошенному (s..e): символьный бюджет мог обрезать
+    # вывод, и следующий чанк «shown_to+1..» перекрывал бы завышенное покрытие →
+    # ложный отказ на законном продолжении. READ_PATH_WARN-е — предупреждение,
+    # READ_PATH_BLOCK-е — отказ. Новые участки файла читаются свободно.
+    cover_key = _read_fingerprint(file_path, 0, 0)[:3]
+    eff_e = max(s, shown_to)
+    spans = _read_coverage.setdefault(cover_key, [])
+    is_repeat = bool(spans) and _overlap_percent(spans, s, eff_e) >= config.READ_PATH_OVERLAP_PERCENT
+    # Номер чтения этого места, включая первое: 2 = первый повтор (как READ_REPEAT_*).
+    pcount = 1
+    if is_repeat:
+        pcount = max(_read_path_counts.get(cover_key, 0), 1) + 1
+        _read_path_counts[cover_key] = pcount
+        if config.READ_PATH_BLOCK and pcount >= config.READ_PATH_BLOCK:
+            print(f"⛔ read_file: повтор прочитанного места ({pcount}x): {path} {s}-{eff_e}")
+            return (f"⛔ Не читаю: '{path}', строки {s}–{eff_e} уже прочитаны (повтор #{pcount} "
+                    f"со сдвигом границ), файл не менялся. Содержимое этого места уже "
+                    f"получено в этом ходе и лежит в контексте (возможно, свёрнуто пометкой "
+                    f"[микро-компакт]). Это НЕ потеря данных. Переходи к действию "
+                    f"(write_file/edit_file/append_file) или читай участок, который ещё не "
+                    f"прочитан. Повторно этот файл не открою.")
+    spans.append((s, eff_e))
+    _read_coverage[cover_key] = _merge_spans(spans)
+
     if shown_to >= total:
         header = f"Файл '{path}': {total} строк (файл целиком, {len(text)} симв.)"
         if s > 1:
@@ -383,7 +396,7 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, encoding: str =
     return result
 
 @tool
-def write_file(path: str, content: str, overwrite: bool = False):
+def write_file(path: str, content: str, overwrite: bool = False, confirm: bool = False):
     """
     Записывает файл в рабочую директорию.
     Если файл существует и overwrite=False — выбрасывает ошибку.
@@ -395,18 +408,20 @@ def write_file(path: str, content: str, overwrite: bool = False):
     if _looks_like_context_marker(content):
         print(f"⛔ write_file: content — пометка окна контекста, запись отклонена: {path}")
         return _context_marker_error("content", path)
-    file_path.parent.mkdir(parents=True, exist_ok=True)
 
     if file_path.exists() and not overwrite:
         return f"❌ Файл уже существует: '{path}'. Используй overwrite=True для перезаписи"
     
-    # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
-    if config.APPROVE_FILES:
+    # Approval: если включён — просим пользователя подтвердить (паттерн close_item).
+    # Побочных эффектов (mkdir) до подтверждения нет: отказ не оставляет мусора.
+    if config.APPROVE_FILES and not confirm:
         preview = content[:80] + ("…" if len(content) > 80 else "")
         return (f"⏸️ Требуется подтверждение. Запись файла: {path}\n"
                 f"Содержимое: {preview}\n"
-                f"Подтверди (вызови write_file снова с теми же аргументами) или откажи.")
+                f"Подтверди (вызови write_file с confirm=True или теми же аргументами) или откажи.")
 
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    
     print(f"📄 Запись файла: {path}")
     eol = _dominant_eol(file_path)
     try:
@@ -430,7 +445,7 @@ def write_file(path: str, content: str, overwrite: bool = False):
                     f"Проверь: 1) права на запись, 2) путь существует, 3) диск не переполнен.")
 
 @tool
-def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
+def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False, confirm: bool = False) -> str:
     """
     Точечно заменяет old_text на new_text в существующем файле (поиск по содержимому).
     Безопаснее полной перезаписи при малом лимите ответа модели.
@@ -472,12 +487,12 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
                 f"или поставь replace_all=True.")
 
     # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
-    if config.APPROVE_FILES:
+    if config.APPROVE_FILES and not confirm:
         preview = old_text[:80] + ("…" if len(old_text) > 80 else "")
         return (f"⏸️ Требуется подтверждение. Правка файла: {path}\n"
                 f"Заменю: {preview}\n"
                 f"На: {new_text[:80] + ('…' if len(new_text) > 80 else '')}\n"
-                f"Подтверди (вызови edit_file снова с теми же аргументами) или откажи.")
+                f"Подтверди (вызови edit_file с confirm=True или теми же аргументами) или откажи.")
 
     new_content = text.replace(old_text, new_text)
     raw = file_path.read_bytes()
@@ -501,7 +516,7 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
     return f"✅ Заменено фрагментов: {n} в '{path}'"
 
 @tool
-def append_file(path: str, content: str) -> str:
+def append_file(path: str, content: str, confirm: bool = False) -> str:
     """
     Дописывает content в конец файла (создаёт файл, если его нет).
     Используется для построения больших файлов по частям, когда весь файл
@@ -516,11 +531,11 @@ def append_file(path: str, content: str) -> str:
         return _context_marker_error("content", path)
     
     # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
-    if config.APPROVE_FILES:
+    if config.APPROVE_FILES and not confirm:
         preview = content[:80] + ("…" if len(content) > 80 else "")
         return (f"⏸️ Требуется подтверждение. Допись в файл: {path}\n"
                 f"Содержимое: {preview}\n"
-                f"Подтверди (вызови append_file снова с теми же аргументами) или откажи.")
+                f"Подтверди (вызови append_file с confirm=True или теми же аргументами) или откажи.")
 
     file_path.parent.mkdir(parents=True, exist_ok=True)
     try:

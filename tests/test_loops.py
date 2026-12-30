@@ -1130,3 +1130,79 @@ def test_read_file_budget_below_output_limit(tmp_path, monkeypatch):
     assert len(res) <= config._tool_output_limit, "read_file не должен превышать потолок вывода"
     assert "…[вывод обрезан" not in res, "тихого среза ступенью _clip_tool_outputs быть не должно"
 
+
+
+# ===== detect_reread: no-bounds read_file не отравляет покрытие =====
+# Регресс: read_file(path) БЕЗ границ на большом файле возвращает только первые
+# ~MAX_READ_LINES строк, а read_span отдаёт sentinel (1, 10**9). Раньше он
+# записывался в покрытие как «весь файл», и любое порционное продолжение того же
+# файла перекрывало его на 100% → ложный reread. Теперь sentinel каппится до
+# реально показываемого максимума.
+
+def test_detect_reread_no_bounds_then_chunks_not_loop():
+    """read_file(path) без границ + порционное продолжение — НЕ цикл."""
+    calls = [_rf("big.cs")] + [_rf("big.cs", s, e) for s, e in [(401, 800), (801, 1200), (1201, 1600)]]
+    assert loopdet.detect_reread(calls, max_reads=3, overlap=90, window=0) is None
+
+
+def test_detect_reread_no_bounds_reread_of_covered_prefix_is_loop():
+    """no-bounds повтор поверх уже покрытого префикса — расточительно, ловится."""
+    calls = [_rf("big.cs", 1, 400), _rf("big.cs"), _rf("big.cs")]
+    key = loopdet.detect_reread(calls, max_reads=3, overlap=90, window=0)
+    assert key == "reread:big.cs"
+
+
+def test_detect_reread_explicit_large_range_not_capped():
+    """Явный большой диапазон (1, 2000) не каппится (в отличие от sentinel)."""
+    calls = [_rf("big.cs", 1, 2000), _rf("big.cs", 1, 2000), _rf("big.cs", 1, 2000)]
+    key = loopdet.detect_reread(calls, max_reads=3, overlap=90, window=0)
+    assert key == "reread:big.cs"
+
+
+def test_detect_reread_no_bounds_max_param():
+    """no_bounds_max управляет каппом sentinel: маленький капп → продолжение ловится."""
+    calls = [_rf("big.cs")] + [_rf("big.cs", s, e) for s, e in [(2, 10), (11, 20)]]
+    # дефолтный капп 400: sentinel → (1, 400), чанки (2,10)/(11,20) внутри → повторы
+    assert loopdet.detect_reread(calls, max_reads=3, overlap=90, window=0) == "reread:big.cs"
+    # большой капп (>= файла) тоже каппит sentinel, но чанки всё равно внутри покрытия
+    assert loopdet.detect_reread(calls, max_reads=3, overlap=90, window=0,
+                                 no_bounds_max=10 ** 6) == "reread:big.cs"
+
+
+# ===== read_file: покрытие по фактически показанным строкам (клиппинг) =====
+# Регресс: символьный бюджет обрезает вывод (shown_to < запрошенного e). Раньше
+# покрытие писалось как (s, e) — завышенное, и следующий чанк «shown_to+1..»
+# перекрывал его → ложный ⛔ на законном продолжении. Теперь пишется (s, shown_to).
+
+def _read_clipped(tmp_path, monkeypatch, spans):
+    """Файл с длинными строками (клиппинг по бюджету), прогон read_file по spans."""
+    from mycoder.tools import file_tools as ft
+    from mycoder.utils import sandbox
+
+    lines = [f"line {i} " + "x" * 30 for i in range(1, 401)]
+    (tmp_path / "clip.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(config, "READ_PATH_WARN", 2)
+    monkeypatch.setattr(config, "READ_PATH_BLOCK", 3)
+    monkeypatch.setattr(config, "READ_PATH_OVERLAP_PERCENT", 90)
+    monkeypatch.setattr(config, "READ_REPEAT_WARN", 0)
+    monkeypatch.setattr(config, "READ_REPEAT_BLOCK", 0)
+    monkeypatch.setattr(config, "WORK_DIR", tmp_path)
+    ft.WORK_DIR = tmp_path
+    sandbox.reset_cache()
+    ft.reset_read_cache()
+    try:
+        return [ft.read_file.func(str(tmp_path / "clip.txt"), s, e) for s, e in spans]
+    finally:
+        ft.reset_read_cache()
+        sandbox.reset_cache()
+
+
+def test_read_file_coverage_uses_shown_range(tmp_path, monkeypatch):
+    """Клиппинг: продолжение (shown_to+1..) после обрезанного чтения — не блокируется."""
+    results = _read_clipped(tmp_path, monkeypatch, [(1, 400), (300, 400), (300, 400)])
+    assert "достигнут лимит" in results[0], "первое чтение должно обрезаться бюджетом"
+    assert not results[0].startswith("⛔")
+    # новый участок после клипа — не повтор (покрытие записано по shown_to, а не по 400)
+    assert not results[1].startswith("⛔"), "продолжение после клипа не должно блокироваться"
+    # первый повтор (pcount=2) при BLOCK=3 ещё не блокируется
+    assert not results[2].startswith("⛔"), "первый повтор (pcount=2) не блокируется при BLOCK=3"

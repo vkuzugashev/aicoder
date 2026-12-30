@@ -339,9 +339,24 @@ def refresh_mcp_tools() -> str:
 # ===== ThreadPool =====
 executor = ThreadPoolExecutor(max_workers=2)
 
+# Маркер замены списка сообщений в состоянии (а не дописывания). fit_window
+# сжимает окно диалога, но это сжатие должно попадать в чекпоинт, иначе
+# state.messages копит всю историю и checkpoint.sqlite растёт неограниченно.
+# add_messages только дописывает, поэтому замена идёт через маркер, который
+# перехватывает редьюсер ниже (строка — сериализуется безопасно).
+_MSG_REPLACE = "__mycoder_replace_messages__"
+
+def _messages_reducer(current, update):
+    """Редьюсер messages: маркер _MSG_REPLACE заменяет список (компакт окна),
+    остальное — стандартное дописывание add_messages (в т.ч. RemoveMessage)."""
+    if update and isinstance(update[0], str) and update[0] == _MSG_REPLACE:
+        return list(update[1:])
+    return add_messages(current, update)
+
+
 # ===== СОСТОЯНИЕ =====
 class AgentState(TypedDict):
-    messages: Annotated[List[BaseMessage], add_messages]
+    messages: Annotated[List[BaseMessage], _messages_reducer]
     continues: int  # сколько авто-продолжений сделано в текущем ходе
     loop_nudged: int  # сколько подталкиваний против зацикливания сделано в текущем ходе
     loop_asked: int   # 0 = не спрашивали, 1 = ждём ответ на LOOP-вопрос, 2 = вопрос исчерпан
@@ -675,7 +690,8 @@ async def call_model(state: AgentState) -> dict:
             if not loop_key and getattr(config, "READ_PATH_BLOCK", 0):
                 loop_key = loopdet.detect_reread(
                     history, config.READ_PATH_BLOCK,
-                    config.READ_PATH_OVERLAP_PERCENT, config.LOOP_WINDOW)
+                    config.READ_PATH_OVERLAP_PERCENT, config.LOOP_WINDOW,
+                    no_bounds_max=config.MAX_READ_LINES)
                 if loop_key:
                     logger.warning(f"Re-read detected: {loop_key}")
             if loop_key:
@@ -1075,6 +1091,7 @@ class ModernAgent:
         self.db = None
         self.thread_id = "main"
         self.total_requests = 0
+        self._prune_count = 0   # сколько раз чистили чекпоинты (для периодичности VACUUM)
         self.start_time = datetime.now()
         self.reader = None      # StdinReader: нужен, чтобы ловить «stop» внутри хода
     
@@ -1085,6 +1102,8 @@ class ModernAgent:
         self.db = await aiosqlite.connect(str(path))
         self.checkpointer = AsyncSqliteSaver(self.db)
         await self.checkpointer.setup()
+        # Сжать чекпоинты сразу: убирает раздувшийся checkpoint.sqlite (VACUUM).
+        await self._prune_checkpoints(force_vacuum=True)
         
         self.graph = build_graph()
         self.graph.checkpointer = self.checkpointer
@@ -1429,6 +1448,8 @@ class ModernAgent:
             log.elapsed = time.time() - log.started
             logger.info(f"Turn completed: steps={log.steps}, tools={len(log.actions)}, duration={log.elapsed:.1f}s, tokens={CTX_INFO.get('tokens', 0):,}")
             self._write_transcript(log, "completed")
+            await self._compact_state_messages(cfg)
+            await self._prune_checkpoints()
             return full
 
         except GraphRecursionError:
@@ -1438,6 +1459,7 @@ class ModernAgent:
             log.reason = f"лимит шагов (RECURSION_LIMIT={config.RECURSION_LIMIT})"
             log.elapsed = time.time() - log.started
             _emit("\n" + "\n".join(log.summary(config.INTERRUPT_SUMMARY_CHARS)), blank=True)
+            await self._compact_state_messages(cfg)
             await self._note_recursion_stop(cfg)
             fill = ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT) if CTX_INFO else 0
             _show_fill(final=True)
@@ -1453,6 +1475,7 @@ class ModernAgent:
             log.reason = f"бюджет действий (MAX_ACTIONS_PER_TURN={config.MAX_ACTIONS_PER_TURN})"
             log.elapsed = time.time() - log.started
             _emit("\n" + "\n".join(log.summary(config.INTERRUPT_SUMMARY_CHARS)), blank=True)
+            await self._compact_state_messages(cfg)
             await self._note_budget_stop(cfg)
             fill = ctx.fill_percent(ctx.request_tokens(CTX_INFO), config.MAX_CONTEXT) if CTX_INFO else 0
             _show_fill(final=True)
@@ -1484,6 +1507,48 @@ class ModernAgent:
             await self.db.commit()
         except Exception:
             pass
+
+    async def _prune_checkpoints(self, force_vacuum: bool = False) -> None:
+        """Удаляет старые чекпоинты тредов (оставляет последние CHECKPOINT_KEEP на
+        тред) и при force_vacuum / раз в CHECKPOINT_VACUUM_EVERY чисток делает
+        VACUUM, чтобы checkpoint.sqlite физически уменьшался, а не копил удалённые
+        строки. Никогда не роняет ход: любая ошибка схемы/БД молча пропускается."""
+        if not self.db:
+            return
+        try:
+            keep = max(1, int(config.CHECKPOINT_KEEP))
+            cur = await self.db.execute("SELECT DISTINCT thread_id FROM checkpoints")
+            threads = await cur.fetchall()
+            for (thread_id,) in threads:
+                cur = await self.db.execute(
+                    "SELECT checkpoint_id FROM checkpoints WHERE thread_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (thread_id, keep))
+                keep_rows = await cur.fetchall()
+                keep_ids = [r[0] for r in keep_rows]
+                if not keep_ids:
+                    continue
+                ph = ",".join("?" for _ in keep_ids)
+                await self.db.execute(
+                    f"DELETE FROM checkpoints WHERE thread_id = ? AND checkpoint_id NOT IN ({ph})",
+                    (thread_id, *keep_ids))
+                await self.db.execute(
+                    f"DELETE FROM writes WHERE thread_id = ? AND checkpoint_id NOT IN ({ph})",
+                    (thread_id, *keep_ids))
+            await self.db.commit()
+        except Exception:
+            try:
+                await self.db.commit()
+            except Exception:
+                pass
+            return
+        self._prune_count += 1
+        do_vacuum = force_vacuum or (int(config.CHECKPOINT_VACUUM_EVERY) > 0
+                                 and self._prune_count % int(config.CHECKPOINT_VACUUM_EVERY) == 0)
+        if do_vacuum:
+            try:
+                await self.db.execute("VACUUM")
+            except Exception:
+                pass
 
     async def reconnect_mcp(self) -> str:
         """
@@ -1606,22 +1671,46 @@ class ModernAgent:
         logger.info("Reset: " + "; ".join(report))
         return "\n".join("  " + line for line in report)
 
-    async def _clean(self):
-
-        """Сжимает только окно текущего треда; состояние проекта и план не трогает."""
+    async def _compact_state_messages(self, cfg: dict) -> None:
+        """Сжимает state.messages треда до fit_window и пишет обратно через
+        маркер _MSG_REPLACE (замена списка, а не дописывание), чтобы чекпоинт
+        не копил всю историю. Молча пропускает при любой ошибке/фейковом графе
+        и при выключенном PERSIST_COMPACTED_WINDOW."""
+        if not config.PERSIST_COMPACTED_WINDOW:
+            return
         try:
-            cfg = {"configurable": {"thread_id": self.thread_id}}
+            if not hasattr(self.graph, "aupdate_state"):
+                return
             state = await self.graph.aget_state(cfg)
             if not (state and state.values):
                 return
-            msgs = state.values.get("messages", [])
-            keep, _ = ctx.fit_window(msgs, ctx.budget_for(0), 6,
-                                     capacity=ctx.capacity_for(0))
-            keep_ids = {getattr(m, "id", None) for m in keep}
-            to_remove = [RemoveMessage(id=m.id) for m in msgs
-                         if getattr(m, "id", None) and m.id not in keep_ids]
-            if to_remove:
-                await self.graph.aupdate_state(cfg, {"messages": to_remove})
+            msgs = list(state.values.get("messages", []))
+            if not msgs:
+                return
+            # Ниже порога COMPACT_START_PERCENT состояние НЕ трогаем: иначе
+            # модель теряет прочитанное и перечитывает те же файлы (окно скачет
+            # 0–3%). Компактим персистед-состояние только когда окно упёрлось в
+            # порог от ёмкости — той же ступенью, что живое окно в call_model.
+            # max_count = config._keep_last_messages (как у живого окна), а не 6:
+            # жёсткий срез до 6 сообщений на каждом ходе голодал контекст.
+            capacity = ctx.capacity_for(0)
+            calibrated = ctx.count_tokens(msgs)
+            if calibrated <= capacity * max(0.0, min(1.0, config.COMPACT_START_PERCENT / 100.0)):
+                return
+            kept, _ = ctx.fit_window(msgs, ctx.budget_for(0), config._keep_last_messages,
+                                     capacity=capacity)
+            if kept == msgs:
+                return
+            await self.graph.aupdate_state(cfg, {"messages": [_MSG_REPLACE, *kept]})
+        except Exception as e:
+            logger.warning(f"Context compact failed: {type(e).__name__}: {e}")
+
+    async def _clean(self):
+        """Сжимает окно текущего треда (state.messages) и чистит старые чекпоинты."""
+        try:
+            cfg = {"configurable": {"thread_id": self.thread_id}}
+            await self._compact_state_messages(cfg)
+            await self._prune_checkpoints()
         except Exception as e:
             logger.warning(f"Context clean failed: {type(e).__name__}: {e}")
     
@@ -1645,6 +1734,7 @@ class ModernAgent:
         except Exception:
             pass
         metrics.save()
+        await self._prune_checkpoints(force_vacuum=True)
         if self.db:
             try:
                 await self.db.close()

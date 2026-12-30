@@ -408,6 +408,15 @@ class Config:
     DATA_DIR = Path(os.getenv("MYCODER_DIR") or WORK_DIR / ".mycoder").resolve()
 
     CHECKPOINT_DIR = DATA_DIR / "checkpoints"
+    # Сколько последних чекпоинтов каждого треда хранить (остальные удаляются,
+    # чтобы checkpoint.sqlite не рос бесконечно). 1 = только последний чекпоинт.
+    CHECKPOINT_KEEP = max(1, int(os.getenv("CHECKPOINT_KEEP", "5")))
+    # Как часто после чистки делать VACUUM (каждые N чисток; 0 — никогда).
+    # VACUUM физически уменьшает файл, но дорогая операция — не каждый ход.
+    CHECKPOINT_VACUUM_EVERY = max(0, int(os.getenv("CHECKPOINT_VACUUM_EVERY", "5")))
+    # Писать сжатое fit_window окно обратно в state.messages (иначе чекпоинт
+    # копит всю историю и растёт до GB). false = прежнее append-only поведение.
+    PERSIST_COMPACTED_WINDOW = os.getenv("PERSIST_COMPACTED_WINDOW", "true").lower() in ("1", "true", "yes", "on")
     CHROMA_DIR = DATA_DIR / "chroma_db"
     LOGS_DIR = DATA_DIR / "logs"
     EMBEDDINGS_DIR = DATA_DIR / "embeddings_cache"

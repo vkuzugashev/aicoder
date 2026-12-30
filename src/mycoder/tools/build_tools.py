@@ -119,7 +119,7 @@ def npm_build(path: str, options: str = ''):
 
 
 @tool
-def run_command(command: str, path: str = "", timeout: int = 0) -> str:
+def run_command(command: str, path: str = "", timeout: int = 0, confirm: bool = False) -> str:
     """
     Выполняет shell-команду в рабочей директории и возвращает результат.
     Параметры:
@@ -130,6 +130,8 @@ def run_command(command: str, path: str = "", timeout: int = 0) -> str:
     Не запускай интерактивные/бесконечные процессы (dev-серверы, --watch) без небольшого timeout.
     Песочница: команда не должна обращаться к путям вне рабочей папки — такие вызовы
     блокируются (cd .., абсолютные пути, редиректы наружу, --prefix/--target/--git-dir).
+    Docker-команды (docker/docker-compose первым токеном) из проверки путей исключаются
+    (монтирования/контексты несут абсолютные хост-пути — это dev-workflow, не обход).
     """
     if not config.ALLOW_SHELL:
         return "❌ Запуск команд отключён (ALLOW_SHELL=false)."
@@ -149,14 +151,16 @@ def run_command(command: str, path: str = "", timeout: int = 0) -> str:
         return sandbox.denial_text(command, problems, "run_command")
 
     t = timeout if timeout and timeout > 0 else config.SHELL_TIMEOUT
+
+    # Approval: если включён — просим пользователя подтвердить (паттерн close_item).
+    # Строка «🖥️ run_command: …» не печатается при отказе — команда не запускалась.
+    if config.APPROVE_COMMANDS and not confirm:
+        return (f"⏸️ Требуется подтверждение. Команда: `{command}` (cwd={cwd}, лимит {int(t)}s). "
+                f"Подтверди (вызови run_command с confirm=True или тем же command) или откажи.")
+
     # Строка ДО запуска: молчаливое ожидание длинной команды выглядит как зависание.
     say(f"🖥️ run_command: {command}  (cwd={cwd}, лимит {int(t)}s, "
         f"Ctrl+Break — прервать ход)")
-
-    # Approval: если включён — просим пользователя подтвердить (паттерн close_item)
-    if config.APPROVE_COMMANDS:
-        return (f"⏸️ Требуется подтверждение. Команда: `{command}` (cwd={cwd}, лимит {int(t)}s). "
-                f"Подтверди (вызови run_command снова с тем же command) или откажи.")
 
     res = processes.run_shell(command, cwd=str(cwd), timeout=t, label=command.strip(),
                               env=sandbox.child_env(cwd))

@@ -256,6 +256,38 @@ def test_budget_capped_at_physical_limit(monkeypatch):
     assert 0.5 <= 1.5 <= 1.5 and 0.5 >= 0.5
 
 
+def test_calibrate_budget_ignores_implausibly_small_input(monkeypatch):
+    """Провайдер вернул 352 токена при оценке 209k (не полный промпт) —
+    калибровка ВВЕРХ не выполняется: иначе фактор прибивался к 1.5, бюджет
+    вытеснения раздувался и компакт переставал срабатывать (окно 829/829)."""
+    monkeypatch.setattr(config, "CALIBRATE_BUDGET", True)
+    monkeypatch.setattr(agent_mod, "BUDGET_FACTOR", 1.0)
+    agent_mod._calibrate_budget(system_tokens=5200, real_input=352,
+                                system_and_window_estimate=209_000)
+    assert agent_mod.BUDGET_FACTOR == 1.0, "мусорное input_tokens не должно калибровать фактор"
+
+
+def test_calibrate_budget_still_lowers_on_real_underestimate(monkeypatch):
+    """Правдоподобно заниженная оценка (ratio>1.15) по-прежнему снижает фактор."""
+    monkeypatch.setattr(config, "CALIBRATE_BUDGET", True)
+    monkeypatch.setattr(agent_mod, "BUDGET_FACTOR", 1.0)
+    agent_mod._calibrate_budget(system_tokens=200, real_input=2000,
+                                system_and_window_estimate=1000)
+    assert agent_mod.BUDGET_FACTOR < 1.0
+
+
+def test_turn_budget_capped_at_capacity(monkeypatch):
+    """Бюджет вытеснения не превышает ёмкость диалога даже при факторе 1.5 —
+    иначе ступени вытеснения в fit_window не срабатывают и окно растёт без предела."""
+    from mycoder.utils import context as c2
+    monkeypatch.setattr(agent_mod, "BUDGET_FACTOR", 1.5)
+    budget = agent_mod._turn_budget(0)
+    assert budget <= c2.capacity_for(0), "потолок = ёмкость, не выше"
+    # при заниженном факторе бюджет ниже ёмкости (потолок не режет легитимные значения)
+    monkeypatch.setattr(agent_mod, "BUDGET_FACTOR", 0.7)
+    assert agent_mod._turn_budget(0) == int(c2.budget_for(0) * 0.7)
+
+
 # ===== РЕТРАИ ВЫЗОВА МОДЕЛИ =====
 
 class _FakeStatusError(Exception):

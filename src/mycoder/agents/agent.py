@@ -442,6 +442,18 @@ def _calibrate_budget(system_tokens: int, real_input: int,
     if real_input <= 0 or system_and_window_estimate <= 0:
         return
     ratio = real_input / system_and_window_estimate
+    # Санитарная проверка: некоторые провайдеры (GigaChat) возвращают в
+    # usage_metadata.input_tokens НЕ полный промпт, а малую часть (реальный
+    # случай: 352 токена при оценке 209k). Такое число не годится для
+    # калибровки ВВЕРХ: 1/ratio улетает в сотни, фактор прибивается к
+    # потолку 1.5, бюджет вытеснения раздувается и компакт перестаёт
+    # срабатывать (окно растёт неограниченно). Вниз калибровать можно —
+    # заниженная оценка реально опасна (упор в окно провайдера).
+    if ratio < 0.5:
+        logger.warning(f"Calibration skipped: input_tokens={real_input} — это "
+                       f"{ratio:.1%} оценки ({system_and_window_estimate:,}); "
+                       f"провайдер вернул не полный размер промпта")
+        return
     # Сдвигаем только при расхождении больше 15%: меньшее — в пределах шума
     if 0.85 <= ratio <= 1.15:
         # оценка точна, плавный возврат к 1.0
@@ -454,8 +466,22 @@ def _calibrate_budget(system_tokens: int, real_input: int,
     # применении): при завышенной оценке (ratio<1) бюджет можно было только
     # снижать, но никогда — вернуть обратно, и он хронически сползал к 0.5,
     # вызывая постоянное вытеснение. Теперь допуск симметричен: [0.5, 1.5],
-    # а физический потолок (MAX_CONTEXT) всё равно держит бюджет в рамках окна.
+    # а физический потолок держит _turn_budget: бюджет вытеснения не превышает
+    # ёмкость диалога даже при факторе 1.5.
     BUDGET_FACTOR = max(0.5, min(1.5, BUDGET_FACTOR))
+
+
+def _turn_budget(system_tokens: int) -> int:
+    """
+    Бюджет вытеснения для текущего хода: budget_for * BUDGET_FACTOR, но НЕ БОЛЬШЕ
+    ёмкости диалога (capacity_for). Без потолка раздутый фактор (например,
+    прибитый к 1.5 мусорным input_tokens от провайдера) поднимал бюджет выше
+    ёмкости — ступени вытеснения в fit_window не срабатывали вовсе, и окно
+    росло неограниченно (реальный инцидент: 209k токенов при ёмкости 200k,
+    окно 829/829, ни одного вытеснения).
+    """
+    return min(int(ctx.budget_for(system_tokens) * BUDGET_FACTOR),
+               ctx.capacity_for(system_tokens))
 
 
 def _compose_window(messages: list, system_msg: SystemMessage, budget: int,
@@ -574,7 +600,7 @@ async def call_model(state: AgentState) -> dict:
     # Ёмкость диалога — база порога COMPACT_START_PERCENT (без резерва под ответ
     # и без BUDGET_FACTOR). Бюджет — жёсткий потолок вытеснения (с ними обоими).
     capacity = ctx.capacity_for(system_tokens)
-    budget = int(ctx.budget_for(system_tokens) * BUDGET_FACTOR)
+    budget = _turn_budget(system_tokens)
     minimal = _compose_window(messages, system_msg, budget, system_tokens, capacity)
 
     logger.info(f"Context: {len(messages)}->{CTX_INFO['kept']} messages, "
@@ -613,7 +639,7 @@ async def call_model(state: AgentState) -> dict:
             if limit and limit < config.MAX_CONTEXT:
                 config.MAX_CONTEXT = limit
                 capacity = ctx.capacity_for(system_tokens)
-                budget = int(ctx.budget_for(system_tokens) * BUDGET_FACTOR)
+                budget = _turn_budget(system_tokens)
             logger.warning(f"Context overflow (factor {factor}): {type(e).__name__}: {str(e)[:200]}")
     if response is None:
         logger.error(f"Model call failed: {type(last_error).__name__}: {last_error}", exc_info=True)
